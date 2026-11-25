@@ -507,7 +507,7 @@ export default function BookingPanel({
                     onChange={(event) =>
                       updateField(seat, 'id', event.target.value.trim().toUpperCase())
                     }
-                    placeholder="e.g. 245535A"
+                    placeholder="e.g. 240000X"
                     autoComplete="off"
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-medium uppercase tracking-wide text-slate-100 placeholder:text-slate-600 focus:border-teal-500 focus:outline-none focus:ring-1 focus:ring-teal-500/40"
                   />

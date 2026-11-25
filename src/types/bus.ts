@@ -1,0 +1,32 @@
+export type CellType = 'seat' | 'aisle' | 'door' | 'driver'
+
+export interface LayoutCell {
+  type: CellType
+  colSpan: number
+  seatCode?: string
+  label?: string
+}
+
+export interface Bus {
+  id: string
+  name: string
+  layout_matrix: LayoutCell[][]
+  is_active: boolean
+  created_at: string
+}
+
+export interface Reservation {
+  id: string
+  bus_id: string
+  seat_code: string
+  student_id: string
+  student_name: string
+  booking_group_id: string
+  created_at: string
+}
+
+export interface SeatBookingInput {
+  seat_code: string
+  student_id: string
+  student_name: string
+}

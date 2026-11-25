@@ -3,10 +3,19 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 CREATE TABLE IF NOT EXISTS public.buses (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   name TEXT NOT NULL,
+  registration_number TEXT NOT NULL DEFAULT '',
+  display_name TEXT NOT NULL DEFAULT '',
+  accent_color TEXT DEFAULT 'sky',
   layout_matrix JSONB NOT NULL,
   is_active BOOLEAN DEFAULT true,
   created_at TIMESTAMPTZ DEFAULT now()
 );
+
+ALTER TABLE public.buses ADD COLUMN IF NOT EXISTS registration_number TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.buses ADD COLUMN IF NOT EXISTS display_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.buses ADD COLUMN IF NOT EXISTS accent_color TEXT DEFAULT 'sky';
+ALTER TABLE public.buses ALTER COLUMN accent_color DROP NOT NULL;
+ALTER TABLE public.buses ALTER COLUMN accent_color SET DEFAULT 'sky';
 
 CREATE TABLE IF NOT EXISTS public.reservations (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -40,9 +49,17 @@ CREATE POLICY "buses_delete_authenticated" ON public.buses
   USING (true);
 
 DROP POLICY IF EXISTS "reservations_select_public" ON public.reservations;
-CREATE POLICY "reservations_select_public" ON public.reservations
-  FOR SELECT TO public
+DROP POLICY IF EXISTS "reservations_select_authenticated" ON public.reservations;
+CREATE POLICY "reservations_select_authenticated" ON public.reservations
+  FOR SELECT TO authenticated
   USING (true);
+
+DROP POLICY IF EXISTS "reservations_update_public" ON public.reservations;
+DROP POLICY IF EXISTS "reservations_update_authenticated" ON public.reservations;
+CREATE POLICY "reservations_update_authenticated" ON public.reservations
+  FOR UPDATE TO authenticated
+  USING (true)
+  WITH CHECK (true);
 
 DROP POLICY IF EXISTS "reservations_delete_public" ON public.reservations;
 DROP POLICY IF EXISTS "reservations_delete_authenticated" ON public.reservations;
@@ -52,13 +69,30 @@ CREATE POLICY "reservations_delete_authenticated" ON public.reservations
 
 REVOKE INSERT, DELETE ON public.buses FROM PUBLIC;
 REVOKE INSERT, DELETE ON public.buses FROM anon;
-REVOKE DELETE ON public.reservations FROM PUBLIC;
-REVOKE DELETE ON public.reservations FROM anon;
+REVOKE UPDATE, DELETE ON public.reservations FROM PUBLIC;
+REVOKE UPDATE, DELETE ON public.reservations FROM anon;
 
 GRANT SELECT ON public.buses TO anon, authenticated;
 GRANT INSERT, DELETE ON public.buses TO authenticated;
-GRANT SELECT ON public.reservations TO anon, authenticated;
-GRANT DELETE ON public.reservations TO authenticated;
+
+REVOKE SELECT ON public.reservations FROM PUBLIC, anon;
+GRANT SELECT ON public.reservations TO authenticated;
+GRANT UPDATE, DELETE ON public.reservations TO authenticated;
+
+DROP VIEW IF EXISTS public.public_reservations;
+CREATE VIEW public.public_reservations
+WITH (security_barrier = true) AS
+SELECT
+  r.id,
+  r.bus_id,
+  r.seat_code,
+  r.student_name,
+  r.booking_group_id,
+  r.created_at
+FROM public.reservations AS r;
+
+REVOKE ALL ON public.public_reservations FROM PUBLIC;
+GRANT SELECT ON public.public_reservations TO anon, authenticated;
 
 CREATE OR REPLACE FUNCTION public.book_seats(p_bus_id UUID, p_seats JSONB)
 RETURNS UUID
@@ -68,10 +102,16 @@ SET search_path = public, pg_temp
 AS $$
 DECLARE
   v_group_id UUID := gen_random_uuid();
+  v_bus_id UUID;
   v_seat JSONB;
   v_seat_code TEXT;
   v_student_id TEXT;
   v_student_name TEXT;
+  v_position_count INT;
+  v_min_row INT;
+  v_max_row INT;
+  v_min_cell INT;
+  v_max_cell INT;
 BEGIN
   IF jsonb_typeof(p_seats) IS DISTINCT FROM 'array' THEN
     RAISE EXCEPTION 'A booking must submit a JSON array of seats.';
@@ -81,11 +121,71 @@ BEGIN
     RAISE EXCEPTION 'A booking must contain one or two seats.';
   END IF;
 
+  SELECT b.id INTO v_bus_id
+  FROM public.buses AS b
+  WHERE b.id = p_bus_id AND b.is_active
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'This bus is not available for booking.';
+  END IF;
+
   FOR v_seat IN SELECT value FROM jsonb_array_elements(p_seats) AS s(value)
   LOOP
-    v_seat_code := v_seat ->> 'seat_code';
-    v_student_id := v_seat ->> 'student_id';
-    v_student_name := v_seat ->> 'student_name';
+    v_seat_code := btrim(v_seat ->> 'seat_code');
+    v_student_id := upper(btrim(v_seat ->> 'student_id'));
+    v_student_name := btrim(v_seat ->> 'student_name');
+
+    IF v_student_name = '' THEN
+      RAISE EXCEPTION 'Please enter the full name for every selected seat.';
+    END IF;
+
+    IF v_student_id !~ '^[0-9]{6}[A-Za-z]$' THEN
+      RAISE EXCEPTION 'Index number % must be 6 digits followed by a letter.', v_student_id;
+    END IF;
+
+    IF NOT EXISTS (
+      SELECT 1
+      FROM public.buses AS b
+      CROSS JOIN LATERAL jsonb_array_elements(b.layout_matrix) WITH ORDINALITY AS layout_rows(row_json, row_ord)
+      CROSS JOIN LATERAL jsonb_array_elements(layout_rows.row_json) WITH ORDINALITY AS layout_cells(cell_json, cell_ord)
+      WHERE b.id = p_bus_id
+        AND layout_cells.cell_json ->> 'type' = 'seat'
+        AND layout_cells.cell_json ->> 'seatCode' = v_seat_code
+    ) THEN
+      RAISE EXCEPTION 'Seat % is not available on this bus.', v_seat_code;
+    END IF;
+  END LOOP;
+
+  IF jsonb_array_length(p_seats) = 2 THEN
+    WITH seat_positions AS (
+      SELECT
+        layout_rows.row_ord AS row_number,
+        layout_cells.cell_ord AS cell_number
+      FROM public.buses AS b
+      CROSS JOIN LATERAL jsonb_array_elements(b.layout_matrix) WITH ORDINALITY AS layout_rows(row_json, row_ord)
+      CROSS JOIN LATERAL jsonb_array_elements(layout_rows.row_json) WITH ORDINALITY AS layout_cells(cell_json, cell_ord)
+      WHERE b.id = p_bus_id
+        AND layout_cells.cell_json ->> 'type' = 'seat'
+        AND layout_cells.cell_json ->> 'seatCode' IN (
+          p_seats -> 0 ->> 'seat_code',
+          p_seats -> 1 ->> 'seat_code'
+        )
+    )
+    SELECT count(*), min(row_number), max(row_number), min(cell_number), max(cell_number)
+    INTO v_position_count, v_min_row, v_max_row, v_min_cell, v_max_cell
+    FROM seat_positions;
+
+    IF v_position_count <> 2 OR v_min_row <> v_max_row OR v_max_cell - v_min_cell <> 1 THEN
+      RAISE EXCEPTION 'Couple seats must be two adjacent seats in the same row.';
+    END IF;
+  END IF;
+
+  FOR v_seat IN SELECT value FROM jsonb_array_elements(p_seats) AS s(value)
+  LOOP
+    v_seat_code := btrim(v_seat ->> 'seat_code');
+    v_student_id := upper(btrim(v_seat ->> 'student_id'));
+    v_student_name := btrim(v_seat ->> 'student_name');
 
     BEGIN
       INSERT INTO public.reservations (bus_id, seat_code, student_id, student_name, booking_group_id)
@@ -97,7 +197,13 @@ BEGIN
         ) THEN
           RAISE EXCEPTION 'A student index number already has an active reservation.';
         END IF;
-        RAISE EXCEPTION 'One or more selected seats were just booked by someone else.';
+        IF EXISTS (
+          SELECT 1 FROM public.reservations r
+          WHERE r.bus_id = p_bus_id AND r.seat_code = v_seat_code
+        ) THEN
+          RAISE EXCEPTION 'One or more selected seats were just booked by someone else.';
+        END IF;
+        RAISE EXCEPTION 'This booking could not be completed. Please try again.';
     END;
   END LOOP;
 
@@ -108,18 +214,43 @@ $$;
 REVOKE ALL ON FUNCTION public.book_seats(UUID, JSONB) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.book_seats(UUID, JSONB) TO anon, authenticated;
 
-DO $$
-BEGIN
-  IF NOT EXISTS (
-    SELECT 1
-    FROM pg_publication_tables
-    WHERE pubname = 'supabase_realtime'
-      AND schemaname = 'public'
-      AND tablename = 'reservations'
-  ) THEN
-    ALTER PUBLICATION supabase_realtime ADD TABLE public.reservations;
-  END IF;
-END $$;
+CREATE OR REPLACE FUNCTION public.lookup_booking_by_index(p_student_id TEXT)
+RETURNS TABLE (
+  id UUID,
+  bus_id UUID,
+  seat_code TEXT,
+  student_id TEXT,
+  student_name TEXT,
+  booking_group_id UUID,
+  created_at TIMESTAMPTZ
+)
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+  WITH matched AS (
+    SELECT booking_group_id
+    FROM public.reservations
+    WHERE student_id = btrim(p_student_id)
+    LIMIT 1
+  )
+  SELECT
+    r.id,
+    r.bus_id,
+    r.seat_code,
+    r.student_id,
+    r.student_name,
+    r.booking_group_id,
+    r.created_at
+  FROM public.reservations AS r
+  INNER JOIN matched AS m ON m.booking_group_id = r.booking_group_id
+  ORDER BY r.seat_code;
+$$;
+
+REVOKE ALL ON FUNCTION public.lookup_booking_by_index(TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.lookup_booking_by_index(TEXT) TO anon, authenticated;
+
+ALTER PUBLICATION supabase_realtime DROP TABLE IF EXISTS public.reservations;
 
 WITH layout(layout_matrix) AS (
   SELECT $$
@@ -229,3 +360,30 @@ CROSS JOIN layout l
 WHERE NOT EXISTS (
   SELECT 1 FROM public.buses b WHERE b.name = t.name
 );
+
+UPDATE public.buses
+SET
+  registration_number = 'HB-' || lpad(split_part(name, ' ', 2), 2, '0'),
+  display_name = name || ' · Hanthana Coach'
+WHERE name ~ '^Bus [0-9]+$'
+  AND (registration_number IS NULL OR registration_number = '');
+
+UPDATE public.buses
+SET accent_color = (
+  ARRAY['sky', 'amber', 'violet', 'orange', 'fuchsia']
+)[(split_part(name, ' ', 2)::int - 1) % 5 + 1]
+WHERE name ~ '^Bus [0-9]+$'
+  AND (
+    accent_color IS NULL
+    OR lower(accent_color) IN (
+      '#14b8a6', '#38bdf8', '#a78bfa', '#fbbf24', '#fb7185', 'teal', 'rose'
+    )
+  );
+
+UPDATE public.buses
+SET accent_color = CASE lower(accent_color)
+  WHEN 'teal' THEN 'sky'
+  WHEN 'rose' THEN 'fuchsia'
+  ELSE accent_color
+END
+WHERE lower(accent_color) IN ('teal', 'rose');

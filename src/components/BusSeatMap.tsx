@@ -1,11 +1,11 @@
 import { useMemo, useState } from 'react'
 import { Disc3, DoorOpen, Eye, EyeOff, Lock, X } from 'lucide-react'
-import type { Bus, Reservation } from '../types/bus'
+import type { Bus, PublicReservation } from '../types/bus'
 import BookingTypeBadge from './BookingTypeBadge'
 
 type BusSeatMapProps = {
   bus: Bus
-  bookedSeatsByCode: Record<string, Reservation>
+  bookedSeatsByCode: Record<string, PublicReservation>
   bookingMode: 'single' | 'couple'
   selectedSeats: string[]
   onSelectSeats: (seats: string[]) => void
@@ -34,7 +34,7 @@ function BookingDetails({
   reservation,
   isCouple,
 }: {
-  reservation: Reservation
+  reservation: PublicReservation
   isCouple: boolean
 }) {
   return (
@@ -53,10 +53,6 @@ function BookingDetails({
           <dd className="truncate text-right text-slate-100">
             {reservation.student_name}
           </dd>
-        </div>
-        <div className="flex items-center justify-between gap-3">
-          <dt className="shrink-0 text-slate-500">Index Number</dt>
-          <dd className="text-right text-slate-100">{reservation.student_id}</dd>
         </div>
         <div className="flex items-center justify-between gap-3">
           <dt className="text-slate-500">Booking Type</dt>

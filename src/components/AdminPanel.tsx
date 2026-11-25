@@ -1,17 +1,28 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { FormEvent } from 'react'
 import type { Session } from '@supabase/supabase-js'
 import {
   AlertCircle,
   Check,
+  Copy,
   Download,
   Loader2,
   LogOut,
+  MessageSquareText,
+  Pencil,
   Plus,
+  RotateCcw,
   ShieldCheck,
   Trash2,
   X,
 } from 'lucide-react'
+import {
+  BUS_COLORS,
+  getBusColor,
+  getBusColorOption,
+  nextUnusedBusColor,
+} from '../lib/busColors'
+import { downloadReceipt } from '../lib/receiptGenerator'
 import { supabase } from '../lib/supabase'
 import BookingTypeBadge from './BookingTypeBadge'
 import BusSeatMap from './BusSeatMap'
@@ -20,13 +31,94 @@ import type { Bus, LayoutCell, Reservation } from '../types/bus'
 type AdminPanelProps = {
   onClose: () => void
   buses: Bus[]
-  reservations: Reservation[]
   onRefresh: () => Promise<void>
 }
 
-type Tab = 'reservations' | 'builder'
+type Tab = 'reservations' | 'messages' | 'builder'
 type CoachMode = 'standard' | 'luxury'
 type TemplateId = 'front' | 'row' | 'rear' | 'back'
+type MessageId = 'launch' | 'reminder' | 'assignment'
+type SavedMessages = Partial<Record<MessageId, string>>
+type EditDraft = {
+  reservation: Reservation
+  studentName: string
+  studentId: string
+  busId: string
+  seatCode: string
+}
+
+const MESSAGES_STORAGE_KEY = 'batchtrip_saved_messages_v1'
+
+type BusEditDraft = {
+  id: string
+  name: string
+  registrationNumber: string
+  displayName: string
+  accentColor: string
+}
+
+type BusColorPickerProps = {
+  value: string
+  onChange: (value: string) => void
+}
+
+const BusColorPicker = ({ value, onChange }: BusColorPickerProps) => {
+  const selectedId = getBusColorOption(value)?.id
+
+  return (
+    <div className="flex flex-wrap gap-2">
+      {BUS_COLORS.map((color) => {
+        const selected = selectedId === color.id
+        return (
+          <button
+            key={color.id}
+            type="button"
+            aria-pressed={selected}
+            title={color.label}
+            onClick={() => onChange(color.id)}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1.5 text-[11px] transition ${
+              selected
+                ? 'border-slate-400 bg-slate-800 text-slate-100'
+                : 'border-slate-700 bg-slate-950 text-slate-400 hover:border-slate-500 hover:text-slate-200'
+            }`}
+          >
+            <span
+              aria-hidden="true"
+              style={{ backgroundColor: color.value }}
+              className={`h-3 w-3 rounded-full ${selected ? 'ring-2 ring-slate-100 ring-offset-1 ring-offset-slate-900' : ''}`}
+            />
+            {color.label}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+const MESSAGE_TEMPLATES: {
+  id: MessageId
+  label: string
+  description: string
+}[] = [
+  {
+    id: 'launch',
+    label: '1 · Platform Launch & Seat Selection',
+    description:
+      'Announce the reservation link, the two seat modes, and the one-booking-per-index rule.',
+  },
+  {
+    id: 'reminder',
+    label: '2 · Seat Selection Reminder',
+    description:
+      'Nudge remaining students with live seats left and booked counts for every bus.',
+  },
+  {
+    id: 'assignment',
+    label: '3 · Final Bus Assignment & Boarding Notice',
+    description:
+      'Share registration numbers, display names, and accent colours for final boarding checks.',
+  },
+]
 
 const seats = (count: number): LayoutCell[] =>
   Array.from({ length: count }, () => ({ type: 'seat' as const, colSpan: 1 }))
@@ -120,6 +212,13 @@ const countSeats = (rows: LayoutCell[][]) =>
     0,
   )
 
+const seatCodesForBus = (bus: Bus) =>
+  bus.layout_matrix.flatMap((row) =>
+    row
+      .filter((cell) => cell.type === 'seat' && cell.seatCode)
+      .map((cell) => cell.seatCode as string),
+  )
+
 const assignSeatCodes = (rows: LayoutCell[][]): LayoutCell[][] => {
   let rowNumber = 0
   return rows.map((row) => {
@@ -140,12 +239,113 @@ const formatDate = (value: string) => {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
 }
 
-export default function AdminPanel({
-  onClose,
-  buses,
-  reservations,
-  onRefresh,
-}: AdminPanelProps) {
+const accentLabel = (color?: string | null) =>
+  getBusColorOption(color)?.label ?? (color?.trim() ? color.trim().toUpperCase() : 'Default')
+
+const readSavedMessages = (): SavedMessages => {
+  try {
+    const raw = window.localStorage.getItem(MESSAGES_STORAGE_KEY)
+    return raw ? (JSON.parse(raw) as SavedMessages) : {}
+  } catch {
+    return {}
+  }
+}
+
+const copyText = async (text: string) => {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text)
+    return
+  }
+  const area = document.createElement('textarea')
+  area.value = text
+  area.style.position = 'fixed'
+  area.style.opacity = '0'
+  document.body.appendChild(area)
+  area.select()
+  document.execCommand('copy')
+  area.remove()
+}
+
+const buildMessages = (buses: Bus[], reservations: Reservation[]) => {
+  const siteUrl = window.location.origin
+  const activeBuses = buses.filter((bus) => bus.is_active)
+  const activeIds = new Set(activeBuses.map((bus) => bus.id))
+  const relevantReservations = reservations.filter((item) => activeIds.has(item.bus_id))
+  const totalSeats = activeBuses.reduce(
+    (total, bus) => total + seatCodesForBus(bus).length,
+    0,
+  )
+  const bookedSeats = relevantReservations.length
+  const availableSeats = Math.max(totalSeats - bookedSeats, 0)
+
+  const bookedForBus = (busId: string) =>
+    relevantReservations.filter((item) => item.bus_id === busId).length
+
+  const busLines = activeBuses.map((bus) => {
+    const seats = seatCodesForBus(bus).length
+    const booked = bookedForBus(bus.id)
+    const registration = bus.registration_number?.trim() || 'Registration pending'
+    const display = bus.display_name?.trim() || bus.name
+    return `• ${display} (${registration}) — ${Math.max(seats - booked, 0)}/${seats} seats available · ${booked} booked`
+  })
+  const busList = busLines.length > 0 ? busLines.join('\n') : '• No active buses yet.'
+
+  const assignmentLines = activeBuses.map((bus) => {
+    const seats = seatCodesForBus(bus).length
+    const booked = bookedForBus(bus.id)
+    const registration = bus.registration_number?.trim() || 'Registration pending'
+    const display = bus.display_name?.trim() || bus.name
+    return `• ${display} — Reg ${registration} · Accent ${accentLabel(bus.accent_color)} · ${booked}/${seats} seats booked`
+  })
+  const assignmentList =
+    assignmentLines.length > 0 ? assignmentLines.join('\n') : '• No active buses yet.'
+
+  return {
+    launch: [
+      '🚀 Hanthana Batch Trip — seat reservation is now open!',
+      '',
+      `Reserve your seat here: ${siteUrl}`,
+      '',
+      'Selection modes:',
+      '• Single — 1 seat for 1 student.',
+      '• Couple — 2 adjacent seats in the same row for 2 students.',
+      '',
+      'Each Index Number can book only once. Please check your name and index before confirming.',
+      '',
+      `Live availability: ${availableSeats} seats available · ${bookedSeats} booked across ${activeBuses.length} buses.`,
+      '',
+      'Active buses:',
+      busList,
+    ].join('\n'),
+    reminder: [
+      '⏰ Seat selection reminder — Hanthana Batch Trip',
+      '',
+      `Reserve here: ${siteUrl}`,
+      '',
+      `Current status: ${bookedSeats} students booked · ${availableSeats} seats still available.`,
+      '',
+      'Remaining seats by bus:',
+      busList,
+      '',
+      'If you have not reserved yet, open the link and choose your seat. Remaining batchmates, please do not miss your spot!',
+    ].join('\n'),
+    assignment: [
+      '🚌 Final bus assignment & boarding notice',
+      '',
+      `Before departure, check the platform using your Index Number to confirm your exact bus: ${siteUrl}`,
+      '',
+      'Bus assignments:',
+      assignmentList,
+      '',
+      `Overall: ${bookedSeats} seats booked · ${availableSeats} available.`,
+      '',
+      'Please travel with your assigned bus only.',
+      'Reminder: wear your seat belt at all times when travelling on expressways. Safe travels!',
+    ].join('\n'),
+  } satisfies Record<MessageId, string>
+}
+
+export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProps) {
   const [session, setSession] = useState<Session | null>(null)
   const [authLoading, setAuthLoading] = useState(true)
   const [email, setEmail] = useState('')
@@ -155,6 +355,8 @@ export default function AdminPanel({
   const [busFilter, setBusFilter] = useState('all')
   const [search, setSearch] = useState('')
   const [pendingCancel, setPendingCancel] = useState<Reservation | null>(null)
+  const [editing, setEditing] = useState<EditDraft | null>(null)
+  const [editError, setEditError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [working, setWorking] = useState(false)
   const [busName, setBusName] = useState('')
@@ -163,6 +365,27 @@ export default function AdminPanel({
   const [rawRows, setRawRows] = useState<LayoutCell[][]>([])
   const [builderError, setBuilderError] = useState<string | null>(null)
   const [createdMessage, setCreatedMessage] = useState<string | null>(null)
+  const [registrationNumber, setRegistrationNumber] = useState('')
+  const [displayName, setDisplayName] = useState('')
+  const [accentColor, setAccentColor] = useState<string | null>(null)
+  const [busEdit, setBusEdit] = useState<BusEditDraft | null>(null)
+  const [busEditError, setBusEditError] = useState<string | null>(null)
+  const [savedMessages, setSavedMessages] = useState<SavedMessages>(readSavedMessages)
+  const [copiedMessageId, setCopiedMessageId] = useState<MessageId | null>(null)
+  const [adminReservations, setAdminReservations] = useState<Reservation[]>([])
+  const [adminReservationsLoading, setAdminReservationsLoading] = useState(false)
+  const [purgeOpen, setPurgeOpen] = useState(false)
+  const [purgeConfirmText, setPurgeConfirmText] = useState('')
+  const [purgeSuccess, setPurgeSuccess] = useState<string | null>(null)
+
+  const refreshAdminReservations = useCallback(async () => {
+    const { data, error } = await supabase.from('reservations').select('*')
+    if (error) {
+      setActionError(error.message)
+      return
+    }
+    setAdminReservations((data ?? []) as Reservation[])
+  }, [])
 
   useEffect(() => {
     let active = true
@@ -170,6 +393,12 @@ export default function AdminPanel({
     const initialize = async () => {
       const { data } = await supabase.auth.getSession()
       if (!active) return
+      if (!data.session) {
+        setAdminReservations([])
+        setAdminReservationsLoading(false)
+      } else {
+        setAdminReservationsLoading(true)
+      }
       setSession(data.session)
       setAuthLoading(false)
     }
@@ -178,6 +407,12 @@ export default function AdminPanel({
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      if (!nextSession) {
+        setAdminReservations([])
+        setAdminReservationsLoading(false)
+      } else {
+        setAdminReservationsLoading(true)
+      }
       setSession(nextSession)
       setAuthLoading(false)
     })
@@ -188,50 +423,149 @@ export default function AdminPanel({
     }
   }, [])
 
+  useEffect(() => {
+    if (!session) return
+
+    let cancelled = false
+
+    const load = async () => {
+      const { data, error } = await supabase.from('reservations').select('*')
+      if (cancelled) return
+      if (error) setActionError(error.message)
+      else setAdminReservations((data ?? []) as Reservation[])
+      setAdminReservationsLoading(false)
+    }
+
+    void load()
+    return () => {
+      cancelled = true
+    }
+  }, [session])
+
   const groupSizes = useMemo(() => {
     const counts = new Map<string, number>()
-    for (const reservation of reservations) {
+    for (const reservation of adminReservations) {
       counts.set(
         reservation.booking_group_id,
         (counts.get(reservation.booking_group_id) ?? 0) + 1,
       )
     }
     return counts
-  }, [reservations])
+  }, [adminReservations])
 
   const busNames = useMemo(
     () => new Map(buses.map((bus) => [bus.id, bus.name])),
     [buses],
   )
 
+  const busById = useMemo(
+    () => new Map(buses.map((bus) => [bus.id, bus])),
+    [buses],
+  )
+
+  const reservationsByGroup = useMemo(() => {
+    const groups = new Map<string, Reservation[]>()
+    for (const reservation of adminReservations) {
+      const group = groups.get(reservation.booking_group_id) ?? []
+      group.push(reservation)
+      groups.set(reservation.booking_group_id, group)
+    }
+    return groups
+  }, [adminReservations])
+
+  const activeBuses = useMemo(() => buses.filter((bus) => bus.is_active), [buses])
+
   const bookingsPerBus = useMemo(() => {
     const counts = new Map<string, number>()
-    for (const reservation of reservations) {
+    for (const reservation of adminReservations) {
       counts.set(reservation.bus_id, (counts.get(reservation.bus_id) ?? 0) + 1)
     }
     return counts
-  }, [reservations])
+  }, [adminReservations])
 
   const normalizedSearch = search.trim().toLowerCase()
   const filteredReservations = useMemo(
     () =>
-      reservations.filter((reservation) => {
+      adminReservations.filter((reservation) => {
         if (busFilter !== 'all' && reservation.bus_id !== busFilter) return false
         if (!normalizedSearch) return true
         return [reservation.student_name, reservation.student_id, reservation.seat_code].some(
           (value) => value.toLowerCase().includes(normalizedSearch),
         )
       }),
-    [reservations, busFilter, normalizedSearch],
+    [adminReservations, busFilter, normalizedSearch],
   )
 
+  const editBus = editing ? buses.find((bus) => bus.id === editing.busId) : undefined
+  const editBusOptions = editing
+    ? [
+        ...activeBuses,
+        ...(activeBuses.some((bus) => bus.id === editing.busId)
+          ? []
+          : buses.filter((bus) => bus.id === editing.busId)),
+      ]
+    : []
+  const editSeatOptions = editing
+    ? Array.from(
+        new Set([
+          ...(editBus ? seatCodesForBus(editBus) : []).filter(
+            (code) =>
+              !adminReservations.some(
+                (item) =>
+                  item.id !== editing.reservation.id &&
+                  item.bus_id === editing.busId &&
+                  item.seat_code === code,
+              ),
+          ),
+          editing.reservation.seat_code,
+        ]),
+      )
+    : []
+
   const previewRows = useMemo(() => assignSeatCodes(rawRows), [rawRows])
+  const builderAccentColor = accentColor ?? nextUnusedBusColor(buses)
   const previewBus: Bus = {
     id: 'preview',
     name: busName.trim() || 'New Bus Preview',
+    registration_number: registrationNumber.trim(),
+    display_name: displayName.trim(),
+    accent_color: builderAccentColor,
     layout_matrix: previewRows,
     is_active: true,
     created_at: '',
+  }
+
+  const liveMessages = useMemo(
+    () => buildMessages(buses, adminReservations),
+    [buses, adminReservations],
+  )
+
+  const persistMessages = (next: SavedMessages) => {
+    setSavedMessages(next)
+    window.localStorage.setItem(MESSAGES_STORAGE_KEY, JSON.stringify(next))
+  }
+
+  const updateMessage = (id: MessageId, value: string) => {
+    setCopiedMessageId(null)
+    persistMessages({ ...savedMessages, [id]: value })
+  }
+
+  const resetMessage = (id: MessageId) => {
+    const next = { ...savedMessages }
+    delete next[id]
+    setCopiedMessageId(null)
+    persistMessages(next)
+  }
+
+  const handleCopyMessage = async (id: MessageId) => {
+    const message = savedMessages[id] ?? liveMessages[id]
+    persistMessages({ ...savedMessages, [id]: message })
+    try {
+      await copyText(message)
+      setCopiedMessageId(id)
+    } catch {
+      setCopiedMessageId(null)
+    }
   }
 
   const handleSignIn = async (event: FormEvent<HTMLFormElement>) => {
@@ -250,6 +584,7 @@ export default function AdminPanel({
       return
     }
 
+    setAdminReservationsLoading(true)
     setSession(data.session)
     setPassword('')
     setAuthLoading(false)
@@ -277,7 +612,87 @@ export default function AdminPanel({
     }
 
     setPendingCancel(null)
-    await onRefresh()
+    await Promise.all([onRefresh(), refreshAdminReservations()])
+  }
+
+  const openEditor = (reservation: Reservation) => {
+    setPendingCancel(null)
+    setEditing({
+      reservation,
+      studentName: reservation.student_name,
+      studentId: reservation.student_id,
+      busId: reservation.bus_id,
+      seatCode: reservation.seat_code,
+    })
+    setEditError(null)
+    setActionError(null)
+  }
+
+  const handleSaveEdit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!editing || working) return
+
+    const { reservation, busId, seatCode } = editing
+    const name = editing.studentName.trim()
+    const studentId = editing.studentId.trim().toUpperCase()
+
+    if (!name || !studentId || !busId || !seatCode) {
+      setEditError('Please complete every field before saving.')
+      return
+    }
+
+    const seatTaken = adminReservations.some(
+      (item) =>
+        item.id !== reservation.id &&
+        item.bus_id === busId &&
+        item.seat_code === seatCode,
+    )
+    if (seatTaken) {
+      setEditError('That seat was just booked by someone else. Choose a different seat.')
+      return
+    }
+
+    const idTaken = adminReservations.some(
+      (item) => item.id !== reservation.id && item.student_id === studentId,
+    )
+    if (idTaken) {
+      setEditError('That index number already has an active reservation.')
+      return
+    }
+
+    setWorking(true)
+    setEditError(null)
+
+    const { error } = await supabase
+      .from('reservations')
+      .update({
+        student_name: name,
+        student_id: studentId,
+        bus_id: busId,
+        seat_code: seatCode,
+      })
+      .eq('id', reservation.id)
+
+    setWorking(false)
+
+    if (error) {
+      if (error.code === '23505') {
+        const conflictByIndex = adminReservations.some(
+          (item) => item.id !== reservation.id && item.student_id === studentId,
+        )
+        setEditError(
+          conflictByIndex
+            ? 'That index number already has an active reservation.'
+            : 'That seat was just booked by someone else. Choose a different seat.',
+        )
+        return
+      }
+      setEditError(error.message)
+      return
+    }
+
+    setEditing(null)
+    await Promise.all([onRefresh(), refreshAdminReservations()])
   }
 
   const handleDeleteBus = async (bus: Bus) => {
@@ -289,13 +704,53 @@ export default function AdminPanel({
       setActionError(error.message)
       return
     }
+    await Promise.all([onRefresh(), refreshAdminReservations()])
+  }
+
+  const openBusEditor = (bus: Bus) => {
+    setActionError(null)
+    setBusEditError(null)
+    setBusEdit({
+      id: bus.id,
+      name: bus.name,
+      registrationNumber: bus.registration_number ?? '',
+      displayName: bus.display_name ?? '',
+      accentColor: getBusColorOption(bus.accent_color)?.id ?? nextUnusedBusColor(buses),
+    })
+  }
+
+  const handleSaveBus = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (!busEdit || working) return
+
+    setWorking(true)
+    setBusEditError(null)
+    setActionError(null)
+
+    const { error } = await supabase
+      .from('buses')
+      .update({
+        registration_number: busEdit.registrationNumber.trim(),
+        display_name: busEdit.displayName.trim() || busEdit.name,
+        accent_color: busEdit.accentColor,
+      })
+      .eq('id', busEdit.id)
+
+    setWorking(false)
+
+    if (error) {
+      setBusEditError(error.message)
+      return
+    }
+
+    setBusEdit(null)
     await onRefresh()
   }
 
-  const handleExportCsv = () => {
+  const downloadReservationsCsv = (rows: Reservation[]) => {
     const header = ['Bus', 'Seat', 'Student Name', 'Index Number', 'Type', 'Booked At']
     const escape = (value: string) => `"${value.replaceAll('"', '""')}"`
-    const lines = filteredReservations.map((reservation) =>
+    const lines = rows.map((reservation) =>
       [
         busNames.get(reservation.bus_id) ?? 'Unknown Bus',
         reservation.seat_code,
@@ -313,9 +768,50 @@ export default function AdminPanel({
     )
     const link = document.createElement('a')
     link.href = url
-    link.download = `bus-attendance-${new Date().toISOString().slice(0, 10)}.csv`
+    link.download = `bus-bookings-${new Date().toISOString().slice(0, 10)}.csv`
     link.click()
     URL.revokeObjectURL(url)
+  }
+
+  const handleExportCsv = () => {
+    downloadReservationsCsv(filteredReservations)
+  }
+
+  const handlePurgeAllReservations = async () => {
+    if (working || purgeConfirmText.trim() !== 'DELETE ALL') return
+
+    setWorking(true)
+    setActionError(null)
+    setPurgeSuccess(null)
+
+    try {
+      downloadReservationsCsv(adminReservations)
+
+      const { error } = await supabase
+        .from('reservations')
+        .delete()
+        .neq('id', '00000000-0000-0000-0000-000000000000')
+
+      if (error) {
+        setActionError(error.message)
+        return
+      }
+
+      setPurgeOpen(false)
+      setPurgeConfirmText('')
+      setPurgeSuccess(
+        'All student reservation records have been purged. The final CSV manifest was downloaded before deletion.',
+      )
+      await Promise.all([onRefresh(), refreshAdminReservations()])
+    } catch (error) {
+      setActionError(
+        error instanceof Error
+          ? error.message
+          : 'The final CSV manifest could not be downloaded. No reservations were deleted.',
+      )
+    } finally {
+      setWorking(false)
+    }
   }
 
   const handleModeChange = (mode: CoachMode) => {
@@ -373,6 +869,9 @@ export default function AdminPanel({
     setCreatedMessage(null)
     const { error } = await supabase.from('buses').insert({
       name,
+      registration_number: registrationNumber.trim(),
+      display_name: displayName.trim() || name,
+      accent_color: builderAccentColor,
       layout_matrix: previewRows,
       is_active: true,
     })
@@ -385,6 +884,9 @@ export default function AdminPanel({
 
     setCreatedMessage(`${name} saved with ${countSeats(previewRows)} seats.`)
     setBusName('')
+    setRegistrationNumber('')
+    setDisplayName('')
+    setAccentColor(null)
     setRowKinds([])
     setRawRows([])
     await onRefresh()
@@ -415,7 +917,6 @@ export default function AdminPanel({
               </div>
               <div>
                 <h2 className="text-sm font-semibold text-slate-100">Admin Login</h2>
-                <p className="text-xs text-slate-500">Sign in with your Supabase account</p>
               </div>
             </div>
             <button
@@ -507,18 +1008,20 @@ export default function AdminPanel({
         <div className="flex gap-2 border-b border-slate-800 px-5 py-3 sm:px-6">
           {([
             ['reservations', 'Reservations Manager'],
+            ['messages', 'Group Messages'],
             ['builder', 'Dynamic Bus Builder'],
           ] as const).map(([id, label]) => (
             <button
               key={id}
               type="button"
               onClick={() => setTab(id)}
-              className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                 tab === id
                   ? 'bg-teal-500 text-slate-950'
                   : 'text-slate-400 hover:bg-slate-800 hover:text-teal-300'
               }`}
             >
+              {id === 'messages' && <MessageSquareText className="h-3.5 w-3.5" />}
               {label}
             </button>
           ))}
@@ -532,6 +1035,24 @@ export default function AdminPanel({
             >
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
               {actionError}
+            </div>
+          )}
+
+          {purgeSuccess && tab === 'reservations' && (
+            <div
+              role="alert"
+              className="mb-4 flex items-start gap-2 rounded-lg border border-teal-500/40 bg-teal-500/10 px-3 py-2 text-xs text-teal-200"
+            >
+              <Check className="mt-0.5 h-4 w-4 shrink-0" />
+              <span className="flex-1">{purgeSuccess}</span>
+              <button
+                type="button"
+                aria-label="Dismiss cleanup confirmation"
+                onClick={() => setPurgeSuccess(null)}
+                className="rounded p-0.5 text-teal-300/70 transition hover:bg-teal-500/10 hover:text-teal-200"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
             </div>
           )}
 
@@ -573,6 +1094,12 @@ export default function AdminPanel({
                 </button>
               </div>
 
+              {adminReservationsLoading && (
+                <p className="text-[11px] text-teal-300">
+                  Loading full reservation details…
+                </p>
+              )}
+
               <div className="overflow-x-auto rounded-xl border border-slate-800">
                 <table className="w-full min-w-[760px] text-left text-xs">
                   <thead className="bg-slate-950/60 text-[10px] uppercase tracking-wider text-slate-500">
@@ -588,8 +1115,12 @@ export default function AdminPanel({
                   </thead>
                   <tbody className="divide-y divide-slate-800">
                     {filteredReservations.map((reservation) => {
-                      const isCouple =
-                        (groupSizes.get(reservation.booking_group_id) ?? 0) > 1
+                      const group =
+                        reservationsByGroup.get(reservation.booking_group_id) ?? [
+                          reservation,
+                        ]
+                      const isCouple = group.length > 1
+                      const bus = busById.get(reservation.bus_id)
                       return (
                         <tr key={reservation.id} className="hover:bg-slate-800/40">
                           <td className="px-3 py-2.5 text-slate-300">
@@ -613,13 +1144,48 @@ export default function AdminPanel({
                             {formatDate(reservation.created_at)}
                           </td>
                           <td className="px-3 py-2.5">
-                            <button
-                              type="button"
-                              onClick={() => setPendingCancel(reservation)}
-                              className="rounded-md border border-rose-900/60 px-2 py-1 text-[11px] text-rose-300 transition hover:bg-rose-950/50"
-                            >
-                              Cancel
-                            </button>
+                            <div className="flex flex-wrap gap-1.5">
+                              <button
+                                type="button"
+                                title="Download receipt image"
+                                onClick={() =>
+                                  downloadReceipt({
+                                    busName: bus?.name ?? 'Unknown Bus',
+                                    registrationNumber: bus?.registration_number,
+                                    busAccentHex: bus?.accent_color,
+                                    bookingType: isCouple ? 'Couple' : 'Single',
+                                    seats: group.map((item) => ({
+                                      seatCode: item.seat_code,
+                                      studentName: item.student_name,
+                                      studentId: item.student_id,
+                                    })),
+                                    bookedAt: reservation.created_at,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 rounded-md border border-teal-500/40 px-2 py-1 text-[11px] text-teal-300 transition hover:bg-teal-500/10"
+                              >
+                                <Download className="h-3 w-3" />
+                                Receipt
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openEditor(reservation)}
+                                className="inline-flex items-center gap-1 rounded-md border border-teal-500/40 px-2 py-1 text-[11px] text-teal-300 transition hover:bg-teal-500/10"
+                              >
+                                <Pencil className="h-3 w-3" />
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditing(null)
+                                  setPendingCancel(reservation)
+                                }}
+                                className="rounded-md border border-rose-900/60 px-2 py-1 text-[11px] text-rose-300 transition hover:bg-rose-950/50"
+                              >
+                                Cancel
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       )
@@ -633,8 +1199,98 @@ export default function AdminPanel({
                 )}
               </div>
               <p className="text-[11px] text-slate-500">
-                Showing {filteredReservations.length} of {reservations.length} reservations
+                Showing {filteredReservations.length} of {adminReservations.length} reservations
               </p>
+
+              <section className="rounded-xl border border-rose-900/60 bg-rose-950/20 p-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-semibold text-rose-200">
+                      Post-Trip Data Cleanup
+                    </h3>
+                    <p className="mt-1 max-w-xl text-[11px] leading-relaxed text-rose-200/70">
+                      Download the final manifest before removing all student reservation
+                      records. This cannot be undone.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActionError(null)
+                      setPurgeSuccess(null)
+                      setPurgeConfirmText('')
+                      setPurgeOpen(true)
+                    }}
+                    className="inline-flex items-center gap-2 rounded-lg border border-rose-800 bg-rose-900/40 px-3 py-2 text-xs font-medium text-rose-200 transition hover:bg-rose-900/70"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Download Final CSV &amp; Purge All Reservations
+                  </button>
+                </div>
+              </section>
+            </div>
+          ) : tab === 'messages' ? (
+            <div className="space-y-5">
+              <div className="rounded-xl border border-slate-800 bg-slate-950/50 p-4">
+                <h3 className="text-sm font-semibold text-slate-100">Group Messages</h3>
+                <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                  Starter announcements are generated from your live buses and reservations.
+                  Edit any message, reset it to refresh live data, then copy it into your
+                  WhatsApp or Telegram batch group.
+                </p>
+              </div>
+
+              {MESSAGE_TEMPLATES.map((template) => {
+                const message = savedMessages[template.id] ?? liveMessages[template.id]
+                const copied = copiedMessageId === template.id
+                return (
+                  <section
+                    key={template.id}
+                    className="rounded-xl border border-slate-800 bg-slate-950/50 p-4"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <h4 className="text-sm font-semibold text-slate-100">
+                          {template.label}
+                        </h4>
+                        <p className="mt-1 text-xs text-slate-500">
+                          {template.description}
+                        </p>
+                      </div>
+                      {copied && (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-teal-500/40 bg-teal-500/10 px-2.5 py-1 text-[11px] font-medium text-teal-300">
+                          <Check className="h-3 w-3" />
+                          Copied & Saved!
+                        </span>
+                      )}
+                    </div>
+                    <textarea
+                      rows={8}
+                      value={message}
+                      onChange={(event) => updateMessage(template.id, event.target.value)}
+                      className="mt-3 w-full resize-y rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs leading-relaxed text-slate-200 placeholder:text-slate-600 focus:border-teal-500 focus:outline-none focus:ring-1 focus:ring-teal-500/40"
+                    />
+                    <div className="mt-3 flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => resetMessage(template.id)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-3 py-1.5 text-[11px] text-slate-300 transition hover:border-teal-500/50 hover:text-teal-300"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        Reset to Default
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyMessage(template.id)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-teal-500 px-3 py-1.5 text-[11px] font-semibold text-slate-950 transition hover:bg-teal-400"
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                        Copy Message
+                      </button>
+                    </div>
+                  </section>
+                )
+              })}
             </div>
           ) : (
             <div className="space-y-6">
@@ -643,41 +1299,153 @@ export default function AdminPanel({
                   Existing Buses
                 </h3>
                 <div className="space-y-2">
-                  {buses.map((bus) => {
+                  {buses.map((bus, index) => {
                     const bookings = bookingsPerBus.get(bus.id) ?? 0
+                    const isEditing = busEdit?.id === bus.id
                     return (
                       <div
                         key={bus.id}
-                        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/50 p-3"
+                        className="rounded-xl border border-slate-800 bg-slate-950/50 p-3"
                       >
-                        <div>
-                          <p className="text-sm font-medium text-slate-100">
-                            {bus.name}
-                            {!bus.is_active && (
-                              <span className="ml-2 text-[10px] text-slate-500">
-                                Inactive
-                              </span>
-                            )}
-                          </p>
-                          <p className="text-[11px] text-slate-500">
-                            {countSeats(bus.layout_matrix)} seats · {bookings} active{' '}
-                            {bookings === 1 ? 'booking' : 'bookings'}
-                          </p>
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div className="flex min-w-0 items-center gap-3">
+                            <span
+                              aria-hidden="true"
+                              style={{ backgroundColor: getBusColor(bus, index) }}
+                              className="h-8 w-1.5 shrink-0 rounded-full"
+                            />
+                            <div className="min-w-0">
+                              <p className="text-sm font-medium text-slate-100">
+                                {bus.name}
+                                {!bus.is_active && (
+                                  <span className="ml-2 text-[10px] text-slate-500">
+                                    Inactive
+                                  </span>
+                                )}
+                              </p>
+                              <p className="truncate text-[11px] text-slate-500">
+                                {bus.display_name?.trim() || 'Display name not set'} ·{' '}
+                                {bus.registration_number?.trim() || 'Registration pending'}{' '}
+                                · {accentLabel(bus.accent_color)}
+                              </p>
+                              <p className="text-[11px] text-slate-500">
+                                {countSeats(bus.layout_matrix)} seats · {bookings} active{' '}
+                                {bookings === 1 ? 'booking' : 'bookings'}
+                              </p>
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setBusEditError(null)
+                                if (isEditing) setBusEdit(null)
+                                else openBusEditor(bus)
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-teal-500/40 px-2.5 py-1.5 text-[11px] text-teal-300 transition hover:bg-teal-500/10"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                              {isEditing ? 'Close Edit' : 'Edit Bus'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={bookings > 0 || working || adminReservationsLoading}
+                              title={
+                                bookings > 0
+                                  ? 'Cancel this bus’s reservations before deleting it'
+                                  : 'Delete bus'
+                              }
+                              onClick={() => handleDeleteBus(bus)}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-900/60 px-2.5 py-1.5 text-[11px] text-rose-300 transition hover:bg-rose-950/50 disabled:cursor-not-allowed disabled:opacity-40"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              Delete Bus
+                            </button>
+                          </div>
                         </div>
-                        <button
-                          type="button"
-                          disabled={bookings > 0 || working}
-                          title={
-                            bookings > 0
-                              ? 'Cancel this bus’s reservations before deleting it'
-                              : 'Delete bus'
-                          }
-                          onClick={() => handleDeleteBus(bus)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-900/60 px-2.5 py-1.5 text-[11px] text-rose-300 transition hover:bg-rose-950/50 disabled:cursor-not-allowed disabled:opacity-40"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                          Delete Bus
-                        </button>
+
+                        {isEditing && busEdit && (
+                          <form
+                            onSubmit={handleSaveBus}
+                            className="mt-3 space-y-3 border-t border-slate-800 pt-3"
+                          >
+                            {busEditError && (
+                              <div
+                                role="alert"
+                                className="flex items-start gap-2 rounded-lg border border-rose-900/60 bg-rose-950/50 px-3 py-2 text-[11px] text-rose-200"
+                              >
+                                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                                <span>{busEditError}</span>
+                              </div>
+                            )}
+                            <div className="grid gap-3 sm:grid-cols-2">
+                              <label className="block">
+                                <span className="mb-1 block text-[11px] text-slate-400">
+                                  Registration Number
+                                </span>
+                                <input
+                                  type="text"
+                                  value={busEdit.registrationNumber}
+                                  onChange={(event) =>
+                                    setBusEdit({
+                                      ...busEdit,
+                                      registrationNumber: event.target.value,
+                                    })
+                                  }
+                                  placeholder="e.g. HB-01"
+                                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-teal-500 focus:outline-none"
+                                />
+                              </label>
+                              <label className="block">
+                                <span className="mb-1 block text-[11px] text-slate-400">
+                                  Bus Name
+                                </span>
+                                <input
+                                  type="text"
+                                  value={busEdit.displayName}
+                                  onChange={(event) =>
+                                    setBusEdit({
+                                      ...busEdit,
+                                      displayName: event.target.value,
+                                    })
+                                  }
+                                  placeholder={bus.name}
+                                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-teal-500 focus:outline-none"
+                                />
+                              </label>
+                            </div>
+                            <div>
+                              <span className="mb-2 block text-[11px] text-slate-400">
+                                Bus Color
+                              </span>
+                              <BusColorPicker
+                                value={busEdit.accentColor}
+                                onChange={(value) =>
+                                  setBusEdit({ ...busEdit, accentColor: value })
+                                }
+                              />
+                            </div>
+                            <div className="flex justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setBusEdit(null)
+                                  setBusEditError(null)
+                                }}
+                                className="rounded-lg border border-slate-700 px-3 py-1.5 text-[11px] text-slate-300 transition hover:bg-slate-800"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="submit"
+                                disabled={working}
+                                className="rounded-lg bg-teal-500 px-3 py-1.5 text-[11px] font-semibold text-slate-950 transition hover:bg-teal-400 disabled:opacity-60"
+                              >
+                                {working ? 'Saving…' : 'Save Bus'}
+                              </button>
+                            </div>
+                          </form>
+                        )}
                       </div>
                     )
                   })}
@@ -729,6 +1497,45 @@ export default function AdminPanel({
                         className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-600 focus:border-teal-500 focus:outline-none"
                       />
                     </label>
+
+                    <div className="grid gap-3 sm:grid-cols-3">
+                      <label className="block">
+                        <span className="mb-1 block text-xs text-slate-400">
+                          Registration Number
+                        </span>
+                        <input
+                          type="text"
+                          value={registrationNumber}
+                          onChange={(event) => setRegistrationNumber(event.target.value)}
+                          placeholder="e.g. NG-9999"
+                          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-600 focus:border-teal-500 focus:outline-none"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="mb-1 block text-xs text-slate-400">
+                          Display Name
+                        </span>
+                        <input
+                          type="text"
+                          value={displayName}
+                          onChange={(event) => setDisplayName(event.target.value)}
+                          placeholder="e.g. Hanthana Super Express"
+                          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-600 focus:border-teal-500 focus:outline-none"
+                        />
+                      </label>
+                      <div className="sm:col-span-3">
+                        <span className="mb-2 block text-xs text-slate-400">
+                          Bus Color
+                        </span>
+                        <BusColorPicker
+                          value={builderAccentColor}
+                          onChange={(value) => setAccentColor(value)}
+                        />
+                        <p className="mt-2 text-[10px] text-slate-500">
+                          Defaults to the next unused color until you choose one.
+                        </p>
+                      </div>
+                    </div>
 
                     <div>
                       <p className="mb-2 text-[11px] text-slate-500">Start from a preset</p>
@@ -903,6 +1710,218 @@ export default function AdminPanel({
                 className="ml-auto rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-300 transition hover:bg-slate-800"
               >
                 Keep booking
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {editing && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center overflow-y-auto bg-slate-950/85 p-4">
+          <form
+            onSubmit={handleSaveEdit}
+            className="w-full max-w-lg rounded-2xl border border-slate-700 bg-slate-900 p-5 shadow-2xl shadow-black/60"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-100">
+                  Edit reservation
+                </h3>
+                <p className="mt-1 text-xs text-slate-500">
+                  Seat {editing.reservation.seat_code} ·{' '}
+                  {busNames.get(editing.reservation.bus_id) ?? 'Unknown Bus'}
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close editor"
+                onClick={() => setEditing(null)}
+                className="rounded-lg p-1 text-slate-500 transition hover:bg-slate-800 hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-5 space-y-3">
+              <label className="block">
+                <span className="mb-1 block text-xs text-slate-400">
+                  Student Full Name
+                </span>
+                <input
+                  type="text"
+                  required
+                  value={editing.studentName}
+                  onChange={(event) => {
+                    setEditing({ ...editing, studentName: event.target.value })
+                    setEditError(null)
+                  }}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-teal-500 focus:outline-none focus:ring-1 focus:ring-teal-500/40"
+                />
+              </label>
+              <label className="block">
+                <span className="mb-1 block text-xs text-slate-400">
+                  Index Number
+                </span>
+                <input
+                  type="text"
+                  required
+                  value={editing.studentId}
+                  onChange={(event) => {
+                    setEditing({
+                      ...editing,
+                      studentId: event.target.value.trim().toUpperCase(),
+                    })
+                    setEditError(null)
+                  }}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-medium uppercase tracking-wide text-slate-100 focus:border-teal-500 focus:outline-none focus:ring-1 focus:ring-teal-500/40"
+                />
+              </label>
+              <label className="block">
+                <span className="mb-1 block text-xs text-slate-400">Bus</span>
+                <select
+                  value={editing.busId}
+                  onChange={(event) => {
+                    setEditing({ ...editing, busId: event.target.value })
+                    setEditError(null)
+                  }}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-teal-500 focus:outline-none focus:ring-1 focus:ring-teal-500/40"
+                >
+                  {editBusOptions.map((bus) => (
+                    <option key={bus.id} value={bus.id}>
+                      {bus.name}
+                      {!bus.is_active ? ' (inactive)' : ''}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="block">
+                <span className="mb-1 block text-xs text-slate-400">Seat Code</span>
+                <select
+                  value={editing.seatCode}
+                  onChange={(event) => {
+                    setEditing({ ...editing, seatCode: event.target.value })
+                    setEditError(null)
+                  }}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-teal-500 focus:outline-none focus:ring-1 focus:ring-teal-500/40"
+                >
+                  {editSeatOptions.map((code) => (
+                    <option key={code} value={code}>
+                      {code}
+                      {code === editing.reservation.seat_code ? ' (current)' : ''}
+                    </option>
+                  ))}
+                </select>
+                <span className="mt-1 block text-[10px] text-slate-500">
+                  Only unbooked seats on the selected bus, plus the current seat, are
+                  shown.
+                </span>
+              </label>
+            </div>
+
+            {editError && (
+              <div
+                role="alert"
+                className="mt-4 flex items-start gap-2 rounded-lg border border-rose-900/60 bg-rose-950/50 px-3 py-2 text-xs text-rose-200"
+              >
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>{editError}</span>
+              </div>
+            )}
+
+            <div className="mt-5 flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setEditing(null)}
+                className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-300 transition hover:bg-slate-800"
+              >
+                Discard Changes
+              </button>
+              <button
+                type="submit"
+                disabled={working}
+                className="rounded-lg bg-teal-500 px-4 py-2 text-xs font-semibold text-slate-950 transition hover:bg-teal-400 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {working ? 'Saving…' : 'Save Changes'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {purgeOpen && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/90 p-4 backdrop-blur-sm">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="purge-title"
+            className="w-full max-w-md rounded-2xl border border-rose-900/70 bg-slate-900 p-5 shadow-2xl shadow-black/60"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="rounded-xl border border-rose-900/60 bg-rose-950/50 p-2">
+                  <Trash2 className="h-4 w-4 text-rose-300" />
+                </div>
+                <div>
+                  <h3 id="purge-title" className="text-sm font-semibold text-slate-100">
+                    Purge all student reservation records?
+                  </h3>
+                  <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
+                    The final CSV manifest will be downloaded first, then every row in{' '}
+                    <span className="font-mono text-rose-300">reservations</span> will be
+                    deleted.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                aria-label="Close cleanup dialog"
+                disabled={working}
+                onClick={() => setPurgeOpen(false)}
+                className="rounded-lg p-1 text-slate-500 transition hover:bg-slate-800 hover:text-slate-200 disabled:opacity-50"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <label className="mt-5 block">
+              <span className="mb-1 block text-xs text-slate-400">
+                Type <span className="font-semibold text-rose-300">DELETE ALL</span> to
+                confirm
+              </span>
+              <input
+                type="text"
+                value={purgeConfirmText}
+                onChange={(event) => {
+                  setPurgeConfirmText(event.target.value)
+                  setActionError(null)
+                }}
+                placeholder="DELETE ALL"
+                autoComplete="off"
+                disabled={working}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-semibold tracking-wide text-slate-100 placeholder:text-slate-600 focus:border-rose-500 focus:outline-none focus:ring-1 focus:ring-rose-500/40 disabled:opacity-60"
+              />
+            </label>
+
+            <div className="mt-5 flex flex-wrap justify-end gap-2">
+              <button
+                type="button"
+                disabled={working}
+                onClick={() => {
+                  setPurgeOpen(false)
+                  setPurgeConfirmText('')
+                }}
+                className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-300 transition hover:bg-slate-800 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={working || purgeConfirmText.trim() !== 'DELETE ALL'}
+                onClick={() => void handlePurgeAllReservations()}
+                className="inline-flex items-center gap-2 rounded-lg bg-rose-700 px-4 py-2 text-xs font-semibold text-rose-50 transition hover:bg-rose-600 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {working && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                {working ? 'Purging…' : 'Download CSV & Purge'}
               </button>
             </div>
           </div>

@@ -1,7 +1,8 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   BusFront,
   CheckCircle2,
+  Download,
   Loader2,
   Search,
   Shield,
@@ -10,19 +11,53 @@ import {
 import AdminPanel from './components/AdminPanel'
 import BookingPanel from './components/BookingPanel'
 import BusSeatMap from './components/BusSeatMap'
+import PolicyModal from './components/PolicyModal'
+import type { PolicyKind } from './components/PolicyModal'
 import { useBusData } from './hooks/useBusData'
-import type { Bus, Reservation } from './types/bus'
+import {
+  downloadReceipt,
+  EXPRESSWAY_SAFETY_NOTICE,
+} from './lib/receiptGenerator'
+import { supabase } from './lib/supabase'
+import type { Bus, PublicReservation } from './types/bus'
 
 type BookingMode = 'single' | 'couple'
+type Route = '/' | '/admin'
+type LookupSeat = PublicReservation & { student_id?: string }
+
+const routeForPath = (pathname: string): Route =>
+  pathname.replace(/\/+$/, '') === '/admin' ? '/admin' : '/'
 
 export default function App() {
   const { buses, reservations, loading, error, refetch } = useBusData()
   const [activeBusId, setActiveBusId] = useState<string | null>(null)
   const [bookingMode, setBookingMode] = useState<BookingMode>('single')
   const [selectedSeats, setSelectedSeats] = useState<string[]>([])
+  const [seatConflictSeats, setSeatConflictSeats] = useState<string[]>([])
   const [lookupOpen, setLookupOpen] = useState(false)
   const [lookupId, setLookupId] = useState('')
-  const [adminOpen, setAdminOpen] = useState(false)
+  const [lookupResult, setLookupResult] = useState<LookupSeat | null>(null)
+  const [lookupRows, setLookupRows] = useState<LookupSeat[]>([])
+  const [lookupGroup, setLookupGroup] = useState<PublicReservation[]>([])
+  const [lookupLoading, setLookupLoading] = useState(false)
+  const [lookupError, setLookupError] = useState<string | null>(null)
+  const [policy, setPolicy] = useState<PolicyKind | null>(null)
+  const [route, setRoute] = useState<Route>(() =>
+    routeForPath(window.location.pathname),
+  )
+
+  useEffect(() => {
+    const handlePopState = () => setRoute(routeForPath(window.location.pathname))
+    window.addEventListener('popstate', handlePopState)
+    return () => window.removeEventListener('popstate', handlePopState)
+  }, [])
+
+  const navigate = (nextRoute: Route) => {
+    if (window.location.pathname !== nextRoute) {
+      window.history.pushState({}, '', nextRoute)
+    }
+    setRoute(nextRoute)
+  }
 
   const activeBus: Bus | null =
     buses.find((bus) => bus.id === activeBusId) ?? buses[0] ?? null
@@ -52,7 +87,7 @@ export default function App() {
   }, [reservations])
 
   const bookedSeatsByCode = useMemo(() => {
-    const seats: Record<string, Reservation> = {}
+    const seats: Record<string, PublicReservation> = {}
     for (const reservation of reservations) {
       if (activeBus && reservation.bus_id === activeBus.id) {
         seats[reservation.seat_code] = reservation
@@ -61,17 +96,102 @@ export default function App() {
     return seats
   }, [reservations, activeBus])
 
-  const normalizedLookupId = lookupId.trim().toUpperCase()
-  const lookupMatch = normalizedLookupId
-    ? reservations.find((item) => item.student_id === normalizedLookupId)
-    : undefined
-  const lookupBus = lookupMatch
-    ? buses.find((bus) => bus.id === lookupMatch.bus_id)
-    : undefined
+  const stolenSeats = useMemo(
+    () => selectedSeats.filter((seat) => Boolean(bookedSeatsByCode[seat])),
+    [selectedSeats, bookedSeatsByCode],
+  )
 
-  const clearSelection = () => setSelectedSeats([])
+  useEffect(() => {
+    if (stolenSeats.length === 0) return
+
+    const applyConflict = async () => {
+      setSeatConflictSeats(stolenSeats)
+      setSelectedSeats([])
+    }
+
+    void applyConflict()
+  }, [stolenSeats])
+
+  const normalizedLookupId = lookupId.trim().toUpperCase()
+
+  const updateLookupId = (value: string) => {
+    const next = value.trim().toUpperCase()
+    setLookupId(next)
+    setLookupResult(null)
+    setLookupRows([])
+    setLookupGroup([])
+    setLookupError(null)
+    setLookupLoading(Boolean(next))
+  }
+
+  useEffect(() => {
+    if (!normalizedLookupId) return
+
+    let cancelled = false
+    const timer = window.setTimeout(async () => {
+      const { data, error } = await supabase.rpc('lookup_booking_by_index', {
+        p_student_id: normalizedLookupId,
+      })
+
+      if (cancelled) return
+
+      if (error) {
+        setLookupError(error.message)
+        setLookupLoading(false)
+        return
+      }
+
+      const rows = (data ?? []) as LookupSeat[]
+      const match = rows.find((row) => row.student_id === normalizedLookupId) ?? rows[0]
+      if (!match) {
+        setLookupLoading(false)
+        return
+      }
+
+      setLookupRows(rows)
+      setLookupResult(match)
+
+      const { data: groupRows, error: groupError } = await supabase
+        .from('public_reservations')
+        .select('id, bus_id, seat_code, student_name, booking_group_id, created_at')
+        .eq('booking_group_id', match.booking_group_id)
+
+      if (cancelled) return
+      if (groupError) setLookupError(groupError.message)
+      else setLookupGroup((groupRows ?? []) as PublicReservation[])
+      setLookupLoading(false)
+    }, 250)
+
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [normalizedLookupId])
+
+  const lookupBus = lookupResult
+    ? buses.find((bus) => bus.id === lookupResult.bus_id)
+    : undefined
+  const lookupSeats: LookupSeat[] =
+    lookupGroup.length > 0
+      ? lookupGroup.map((seat) => ({
+          ...seat,
+          student_id: lookupRows.find((row) => row.id === seat.id)?.student_id,
+        }))
+      : lookupRows
+  const lookupIsCouple = lookupSeats.length > 1
+
+  const clearSelection = () => {
+    setSeatConflictSeats([])
+    setSelectedSeats([])
+  }
+
+  const handleSelectSeats = (nextSeats: string[]) => {
+    setSeatConflictSeats([])
+    setSelectedSeats(nextSeats)
+  }
 
   const handleBookingSuccess = () => {
+    setSeatConflictSeats([])
     setSelectedSeats([])
     void refetch()
   }
@@ -86,7 +206,7 @@ export default function App() {
             </div>
             <div>
               <h1 className="text-base font-semibold tracking-tight text-slate-100 sm:text-lg">
-                Batch Trip · Bus Seat Reservation
+                Hanthana Batch Trip · Bus Seat Picker
               </h1>
               <p className="text-xs text-slate-500">
                 Pick your bus, choose a seat, and reserve instantly.
@@ -106,7 +226,7 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => setAdminOpen(true)}
+              onClick={() => navigate('/admin')}
               className="inline-flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-xs text-slate-400 transition hover:border-teal-500/40 hover:text-teal-300"
             >
               <Shield className="h-4 w-4" />
@@ -230,7 +350,7 @@ export default function App() {
                   bookedSeatsByCode={bookedSeatsByCode}
                   bookingMode={bookingMode}
                   selectedSeats={selectedSeats}
-                  onSelectSeats={setSelectedSeats}
+                  onSelectSeats={handleSelectSeats}
                 />
               </section>
 
@@ -238,13 +358,43 @@ export default function App() {
                 selectedBus={activeBus}
                 bookingMode={bookingMode}
                 selectedSeats={selectedSeats}
+                stolenSeats={seatConflictSeats}
                 onClearSelection={clearSelection}
                 onBookingSuccess={handleBookingSuccess}
+                onRefetch={refetch}
               />
             </div>
           </>
         )}
       </main>
+
+      <footer className="border-t border-slate-800 bg-slate-950/85">
+        <div className="mx-auto flex max-w-7xl flex-col gap-3 px-4 py-5 sm:flex-row sm:items-center sm:justify-between sm:px-6 lg:px-8">
+          <p className="max-w-2xl text-[11px] leading-relaxed text-slate-500">
+            Seats are allocated for the entire round-trip journey. Check the platform
+            before departure for final bus assignments.
+          </p>
+          <div className="flex shrink-0 items-center gap-3 text-[11px]">
+            <button
+              type="button"
+              onClick={() => setPolicy('privacy')}
+              className="font-medium text-slate-400 transition hover:text-teal-300"
+            >
+              Privacy Notice
+            </button>
+            <span aria-hidden="true" className="text-slate-700">
+              ·
+            </span>
+            <button
+              type="button"
+              onClick={() => setPolicy('terms')}
+              className="font-medium text-slate-400 transition hover:text-teal-300"
+            >
+              Terms of Use
+            </button>
+          </div>
+        </div>
+      </footer>
 
       {lookupOpen && (
         <div
@@ -284,9 +434,7 @@ export default function App() {
                 <input
                   type="text"
                   value={lookupId}
-                  onChange={(event) =>
-                    setLookupId(event.target.value.trim().toUpperCase())
-                  }
+                  onChange={(event) => updateLookupId(event.target.value)}
                   placeholder="e.g. 240000X"
                   autoComplete="off"
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 py-2.5 pl-10 pr-3 text-sm font-medium uppercase tracking-wide text-slate-100 placeholder:text-slate-600 focus:border-teal-500 focus:outline-none focus:ring-1 focus:ring-teal-500/40"
@@ -299,7 +447,19 @@ export default function App() {
                 <p className="rounded-lg border border-dashed border-slate-700 px-3 py-4 text-center text-xs text-slate-500">
                   Your booking details will appear here.
                 </p>
-              ) : lookupMatch ? (
+              ) : lookupLoading ? (
+                <p className="flex items-center justify-center gap-2 rounded-lg border border-slate-700 px-3 py-4 text-xs text-slate-400">
+                  <Loader2 className="h-4 w-4 animate-spin text-teal-400" />
+                  Checking exact index number…
+                </p>
+              ) : lookupError ? (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-rose-900/60 bg-rose-950/40 px-3 py-3 text-xs text-rose-200"
+                >
+                  Could not check this index number: {lookupError}
+                </div>
+              ) : lookupResult ? (
                 <div className="rounded-xl border border-teal-500/30 bg-teal-500/10 p-4">
                   <div className="flex items-center gap-2 text-teal-300">
                     <CheckCircle2 className="h-4 w-4" />
@@ -311,20 +471,67 @@ export default function App() {
                       {lookupBus?.name ?? 'Unknown bus'}
                     </span>
                   </p>
-                  <p className="mt-1 text-xs text-slate-400">
-                    Seat:{' '}
-                    <span className="font-semibold text-teal-300">
-                      {lookupMatch.seat_code}
-                    </span>
-                  </p>
-                  <p className="mt-1 text-xs text-slate-400">
-                    Student:{' '}
-                    <span className="text-slate-100">{lookupMatch.student_name}</span>
-                  </p>
-                  <p className="mt-1 text-xs text-slate-400">
-                    Index:{' '}
-                    <span className="text-slate-100">{lookupMatch.student_id}</span>
-                  </p>
+                  {lookupBus?.registration_number && (
+                    <p className="mt-1 text-xs text-slate-400">
+                      Registration:{' '}
+                      <span className="text-slate-100">
+                        {lookupBus.registration_number}
+                      </span>
+                    </p>
+                  )}
+                  <div className="mt-2 space-y-2">
+                    {lookupSeats.map((item) => (
+                      <div
+                        key={item.id}
+                        className="rounded-lg border border-slate-800 bg-slate-950/50 px-3 py-2"
+                      >
+                        <p className="text-xs text-slate-400">
+                          {lookupIsCouple ? 'Couple · ' : ''}Seat:{' '}
+                          <span className="font-semibold text-teal-300">
+                            {item.seat_code}
+                          </span>
+                        </p>
+                        <p className="mt-1 text-xs text-slate-400">
+                          Student:{' '}
+                          <span className="text-slate-100">{item.student_name}</span>
+                        </p>
+                        <p className="mt-1 text-xs text-slate-400">
+                          Index:{' '}
+                          <span className="text-slate-100">
+                            {item.student_id ?? 'Not available'}
+                          </span>
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                  <div
+                    role="note"
+                    className="mt-3 flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-left text-[11px] leading-relaxed text-amber-200"
+                  >
+                    <Shield className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-300" />
+                    <span>{EXPRESSWAY_SAFETY_NOTICE}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadReceipt({
+                        busName: lookupBus?.name ?? 'Unknown bus',
+                        registrationNumber: lookupBus?.registration_number,
+                        busAccentHex: lookupBus?.accent_color,
+                        bookingType: lookupIsCouple ? 'Couple' : 'Single',
+                        seats: lookupSeats.map((item) => ({
+                          seatCode: item.seat_code,
+                          studentName: item.student_name,
+                          studentId: item.student_id ?? normalizedLookupId,
+                        })),
+                        bookedAt: lookupResult.created_at,
+                      })
+                    }
+                    className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-lg border border-teal-500/40 bg-teal-500/10 px-3 py-2 text-xs font-semibold text-teal-300 transition hover:bg-teal-500/20"
+                  >
+                    <Download className="h-4 w-4" />
+                    Download Receipt
+                  </button>
                 </div>
               ) : (
                 <div
@@ -339,14 +546,19 @@ export default function App() {
         </div>
       )}
 
-      {adminOpen && (
+      {route === '/admin' && (
         <AdminPanel
-          onClose={() => setAdminOpen(false)}
+          onClose={() => navigate('/')}
           buses={buses}
-          reservations={reservations}
           onRefresh={refetch}
         />
       )}
+
+      <PolicyModal
+        policy={policy}
+        onClose={() => setPolicy(null)}
+        onSelect={setPolicy}
+      />
     </div>
   )
 }

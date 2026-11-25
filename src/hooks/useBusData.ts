@@ -1,95 +1,95 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import type { RealtimeChannel } from '@supabase/supabase-js'
+import { useCallback, useEffect, useState } from 'react'
 import { supabase } from '../lib/supabase'
-import type { Bus, Reservation } from '../types/bus'
+import type { Bus, PublicReservation } from '../types/bus'
+
+const POLL_INTERVAL_MS = 3_000
+
+const errorMessage = (err: unknown) =>
+  err instanceof Error ? err.message : 'Failed to load bus data.'
 
 export function useBusData() {
   const [buses, setBuses] = useState<Bus[]>([])
-  const [reservations, setReservations] = useState<Reservation[]>([])
+  const [reservations, setReservations] = useState<PublicReservation[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
-  const activeBusIdsRef = useRef<Set<string>>(new Set())
+
+  const applyData = useCallback(async () => {
+    const { data: busRows, error: busesError } = await supabase
+      .from('buses')
+      .select('*')
+      .eq('is_active', true)
+      .order('name', { ascending: true })
+
+    if (busesError) throw busesError
+
+    const nextBuses = (busRows ?? []) as Bus[]
+    const busIds = nextBuses.map((bus) => bus.id)
+
+    let nextReservations: PublicReservation[] = []
+
+    if (busIds.length > 0) {
+      const { data: reservationRows, error: reservationsError } = await supabase
+        .from('public_reservations')
+        .select('*')
+        .in('bus_id', busIds)
+
+      if (reservationsError) throw reservationsError
+      nextReservations = (reservationRows ?? []) as PublicReservation[]
+    }
+
+    setBuses(nextBuses)
+    setReservations(nextReservations)
+  }, [])
 
   const refetch = useCallback(async () => {
     setLoading(true)
     setError(null)
 
     try {
-      const { data: busRows, error: busesError } = await supabase
-        .from('buses')
-        .select('*')
-        .eq('is_active', true)
-        .order('name', { ascending: true })
-
-      if (busesError) throw busesError
-
-      const nextBuses = (busRows ?? []) as Bus[]
-      const busIds = nextBuses.map((bus) => bus.id)
-      activeBusIdsRef.current = new Set(busIds)
-
-      let nextReservations: Reservation[] = []
-
-      if (busIds.length > 0) {
-        const { data: reservationRows, error: reservationsError } = await supabase
-          .from('reservations')
-          .select('*')
-          .in('bus_id', busIds)
-
-        if (reservationsError) throw reservationsError
-        nextReservations = (reservationRows ?? []) as Reservation[]
-      }
-
-      setBuses(nextBuses)
-      setReservations(nextReservations)
+      await applyData()
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load bus data.')
+      setError(errorMessage(err))
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [applyData])
 
   useEffect(() => {
     let cancelled = false
-    let channel: RealtimeChannel | null = null
 
     const initialize = async () => {
-      await refetch()
-      if (cancelled) return
-
-      channel = supabase
-        .channel('public:reservations')
-        .on<Reservation>(
-          'postgres_changes',
-          { event: 'INSERT', schema: 'public', table: 'reservations' },
-          (payload) => {
-            const inserted = payload.new
-            if (!activeBusIdsRef.current.has(inserted.bus_id)) return
-            setReservations((current) =>
-              current.some((item) => item.id === inserted.id)
-                ? current
-                : [...current, inserted],
-            )
-          },
-        )
-        .on<Reservation>(
-          'postgres_changes',
-          { event: 'DELETE', schema: 'public', table: 'reservations' },
-          (payload) => {
-            const deletedId = payload.old.id
-            if (!deletedId) return
-            setReservations((current) => current.filter((item) => item.id !== deletedId))
-          },
-        )
-        .subscribe()
+      try {
+        await applyData()
+        if (!cancelled) setError(null)
+      } catch (err) {
+        if (!cancelled) setError(errorMessage(err))
+      } finally {
+        if (!cancelled) setLoading(false)
+      }
     }
 
     void initialize()
 
+    const poll = () => {
+      if (document.visibilityState !== 'visible') return
+      void applyData()
+        .then(() => setError(null))
+        .catch((err) => setError(errorMessage(err)))
+    }
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') poll()
+    }
+
+    const interval = window.setInterval(poll, POLL_INTERVAL_MS)
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+
     return () => {
       cancelled = true
-      if (channel) void supabase.removeChannel(channel)
+      window.clearInterval(interval)
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
     }
-  }, [refetch])
+  }, [applyData])
 
   return { buses, reservations, loading, error, refetch }
 }

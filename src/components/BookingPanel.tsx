@@ -33,7 +33,7 @@ type FormError = { key: string; message: string }
 type Confirmation = {
   busName: string
   registrationNumber?: string
-  busAccentHex?: string
+  busAccentHex?: string | null
   bookingType: 'Single' | 'Couple'
   seats: { seatCode: string; studentName: string; studentId: string }[]
 }

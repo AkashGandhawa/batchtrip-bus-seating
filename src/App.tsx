@@ -14,6 +14,7 @@ import BusSeatMap from './components/BusSeatMap'
 import PolicyModal from './components/PolicyModal'
 import type { PolicyKind } from './components/PolicyModal'
 import { useBusData } from './hooks/useBusData'
+import { BUS_COLORS, getBusColor, getBusColorOption } from './lib/busColors'
 import {
   downloadReceipt,
   EXPRESSWAY_SAFETY_NOTICE,
@@ -272,11 +273,13 @@ export default function App() {
                 </span>
               </div>
               <div className="-mx-1 flex gap-2 overflow-x-auto px-1 pb-2">
-                {buses.map((bus) => {
+                {buses.map((bus, index) => {
                   const total = seatTotals.get(bus.id) ?? 0
                   const bookedCount = bookedByBus.get(bus.id)?.size ?? 0
                   const available = Math.max(total - bookedCount, 0)
                   const isActive = bus.id === activeBus.id
+                  const accentHex = getBusColor(bus, index)
+                  const accent = getBusColorOption(accentHex) ?? BUS_COLORS[0]
 
                   return (
                     <button
@@ -286,18 +289,31 @@ export default function App() {
                         setActiveBusId(bus.id)
                         clearSelection()
                       }}
-                      className={`min-w-36 shrink-0 rounded-xl border px-4 py-3 text-left transition ${
+                      className={`relative min-w-36 shrink-0 overflow-hidden rounded-xl border px-4 py-3 text-left transition ${
                         isActive
-                          ? 'border-teal-500/60 bg-teal-500/10 shadow-lg shadow-teal-500/10'
+                          ? `${accent.selectedBorderClass} ${accent.selectedBackgroundClass} shadow-lg`
                           : 'border-slate-800 bg-slate-900 hover:border-slate-700 hover:bg-slate-900/70'
                       }`}
                     >
                       <span
-                        className={`block text-sm font-semibold ${
-                          isActive ? 'text-teal-300' : 'text-slate-200'
+                        aria-hidden="true"
+                        style={{ backgroundColor: accentHex }}
+                        className={`absolute inset-x-0 top-0 h-1 w-full rounded-t ${accent.barClass}`}
+                      />
+                      <span
+                        className={`flex items-center gap-2 text-sm font-semibold ${
+                          isActive ? accent.selectedTitleClass : 'text-slate-200'
                         }`}
                       >
-                        {bus.name}
+                        <span
+                          aria-hidden="true"
+                          style={{ backgroundColor: accentHex }}
+                          className={`h-2 w-2 shrink-0 rounded-full ${accent.dotClass}`}
+                        />
+                        <span className="truncate">{bus.name}</span>
+                      </span>
+                      <span className="mt-1 block truncate text-[11px] text-slate-500">
+                        {bus.registration_number?.trim() || 'Registration pending'}
                       </span>
                       <span className="mt-1 block text-[11px] text-slate-500">
                         {available} / {total} available

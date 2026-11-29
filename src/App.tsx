@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import type { Session } from '@supabase/supabase-js'
 import {
   BusFront,
   CheckCircle2,
@@ -46,6 +47,26 @@ export default function App() {
   const [route, setRoute] = useState<Route>(() =>
     routeForPath(window.location.pathname),
   )
+  const [session, setSession] = useState<Session | null>(null)
+
+  useEffect(() => {
+    let active = true
+
+    void supabase.auth.getSession().then(({ data }) => {
+      if (active) setSession(data.session)
+    })
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      setSession(nextSession)
+    })
+
+    return () => {
+      active = false
+      subscription.unsubscribe()
+    }
+  }, [])
 
   useEffect(() => {
     const handlePopState = () => setRoute(routeForPath(window.location.pathname))
@@ -225,14 +246,16 @@ export default function App() {
               <span className="hidden sm:inline">My Booking / Check Seat</span>
               <span className="sm:hidden">Check Seat</span>
             </button>
-            <button
-              type="button"
-              onClick={() => navigate('/admin')}
-              className="inline-flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-xs text-slate-400 transition hover:border-teal-500/40 hover:text-teal-300"
-            >
-              <Shield className="h-4 w-4" />
-              Admin
-            </button>
+            {session && (
+              <button
+                type="button"
+                onClick={() => navigate('/admin')}
+                className="inline-flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-xs text-slate-400 transition hover:border-teal-500/40 hover:text-teal-300"
+              >
+                <Shield className="h-4 w-4" />
+                Admin
+              </button>
+            )}
           </div>
         </div>
       </header>

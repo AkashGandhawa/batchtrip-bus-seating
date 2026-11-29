@@ -6,9 +6,8 @@ export type BusColor = {
   value: string
   barClass: string
   dotClass: string
-  selectedBorderClass: string
-  selectedBackgroundClass: string
-  selectedTitleClass: string
+  selectedCard: string
+  selectedText: string
 }
 
 export const BUS_COLORS: readonly BusColor[] = [
@@ -18,9 +17,8 @@ export const BUS_COLORS: readonly BusColor[] = [
     value: '#38bdf8',
     barClass: 'bg-sky-400',
     dotClass: 'bg-sky-400',
-    selectedBorderClass: 'border-sky-400',
-    selectedBackgroundClass: 'bg-sky-500/10',
-    selectedTitleClass: 'text-sky-300',
+    selectedCard: 'border-sky-400 bg-sky-500/10 ring-1 ring-sky-400/50',
+    selectedText: 'text-sky-300',
   },
   {
     id: 'amber',
@@ -28,9 +26,8 @@ export const BUS_COLORS: readonly BusColor[] = [
     value: '#fbbf24',
     barClass: 'bg-amber-400',
     dotClass: 'bg-amber-400',
-    selectedBorderClass: 'border-amber-400',
-    selectedBackgroundClass: 'bg-amber-500/10',
-    selectedTitleClass: 'text-amber-300',
+    selectedCard: 'border-amber-400 bg-amber-500/10 ring-1 ring-amber-400/50',
+    selectedText: 'text-amber-300',
   },
   {
     id: 'violet',
@@ -38,9 +35,8 @@ export const BUS_COLORS: readonly BusColor[] = [
     value: '#a78bfa',
     barClass: 'bg-violet-400',
     dotClass: 'bg-violet-400',
-    selectedBorderClass: 'border-violet-400',
-    selectedBackgroundClass: 'bg-violet-500/10',
-    selectedTitleClass: 'text-violet-300',
+    selectedCard: 'border-violet-400 bg-violet-500/10 ring-1 ring-violet-400/50',
+    selectedText: 'text-violet-300',
   },
   {
     id: 'orange',
@@ -48,9 +44,8 @@ export const BUS_COLORS: readonly BusColor[] = [
     value: '#fb923c',
     barClass: 'bg-orange-400',
     dotClass: 'bg-orange-400',
-    selectedBorderClass: 'border-orange-400',
-    selectedBackgroundClass: 'bg-orange-500/10',
-    selectedTitleClass: 'text-orange-300',
+    selectedCard: 'border-orange-400 bg-orange-500/10 ring-1 ring-orange-400/50',
+    selectedText: 'text-orange-300',
   },
   {
     id: 'fuchsia',
@@ -58,9 +53,8 @@ export const BUS_COLORS: readonly BusColor[] = [
     value: '#e879f9',
     barClass: 'bg-fuchsia-400',
     dotClass: 'bg-fuchsia-400',
-    selectedBorderClass: 'border-fuchsia-400',
-    selectedBackgroundClass: 'bg-fuchsia-500/10',
-    selectedTitleClass: 'text-fuchsia-300',
+    selectedCard: 'border-fuchsia-400 bg-fuchsia-500/10 ring-1 ring-fuchsia-400/50',
+    selectedText: 'text-fuchsia-300',
   },
   {
     id: 'indigo',
@@ -68,9 +62,8 @@ export const BUS_COLORS: readonly BusColor[] = [
     value: '#818cf8',
     barClass: 'bg-indigo-400',
     dotClass: 'bg-indigo-400',
-    selectedBorderClass: 'border-indigo-400',
-    selectedBackgroundClass: 'bg-indigo-500/10',
-    selectedTitleClass: 'text-indigo-300',
+    selectedCard: 'border-indigo-400 bg-indigo-500/10 ring-1 ring-indigo-400/50',
+    selectedText: 'text-indigo-300',
   },
 ]
 
@@ -94,7 +87,11 @@ const normalizeColorValue = (value?: string | null) =>
 export const getBusColorOption = (value?: string | null): BusColor | null => {
   const normalized = normalizeColorValue(value)
   const id = LEGACY_COLOR_VALUES[normalized] ?? normalized
-  return BUS_COLORS.find((color) => color.id === id) ?? null
+  return (
+    BUS_COLORS.find((color) => color.id === id) ??
+    BUS_COLORS.find((color) => color.value === normalized) ??
+    null
+  )
 }
 
 export const getBusColorIndex = (

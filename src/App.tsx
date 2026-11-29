@@ -14,7 +14,7 @@ import BusSeatMap from './components/BusSeatMap'
 import PolicyModal from './components/PolicyModal'
 import type { PolicyKind } from './components/PolicyModal'
 import { useBusData } from './hooks/useBusData'
-import { BUS_COLORS, getBusColor, getBusColorOption } from './lib/busColors'
+import { getBusColorOptionForBus } from './lib/busColors'
 import {
   downloadReceipt,
   EXPRESSWAY_SAFETY_NOTICE,
@@ -278,8 +278,8 @@ export default function App() {
                   const bookedCount = bookedByBus.get(bus.id)?.size ?? 0
                   const available = Math.max(total - bookedCount, 0)
                   const isActive = bus.id === activeBus.id
-                  const accentHex = getBusColor(bus, index)
-                  const accent = getBusColorOption(accentHex) ?? BUS_COLORS[0]
+                  const accent = getBusColorOptionForBus(bus, index)
+                  const accentHex = accent.value
 
                   return (
                     <button
@@ -291,7 +291,7 @@ export default function App() {
                       }}
                       className={`relative min-w-36 shrink-0 overflow-hidden rounded-xl border px-4 py-3 text-left transition ${
                         isActive
-                          ? `${accent.selectedBorderClass} ${accent.selectedBackgroundClass} shadow-lg`
+                          ? `${accent.selectedCard} shadow-lg`
                           : 'border-slate-800 bg-slate-900 hover:border-slate-700 hover:bg-slate-900/70'
                       }`}
                     >
@@ -302,7 +302,7 @@ export default function App() {
                       />
                       <span
                         className={`flex items-center gap-2 text-sm font-semibold ${
-                          isActive ? accent.selectedTitleClass : 'text-slate-200'
+                          isActive ? accent.selectedText : 'text-slate-200'
                         }`}
                       >
                         <span
@@ -385,7 +385,7 @@ export default function App() {
       </main>
 
       <footer className="border-t border-slate-800 bg-slate-950/85">
-        <div className="mx-auto flex max-w-7xl flex-col gap-3 px-4 py-5 sm:flex-row sm:items-center sm:justify-between sm:px-6 lg:px-8">
+        <div className="mx-auto flex max-w-7xl flex flex-wrap items-center justify-start gap-x-3 gap-y-1.5 px-4 py-5 sm:px-6 lg:px-8">
           <p className="max-w-2xl text-[11px] leading-relaxed text-slate-500">
             Seats are allocated for the entire round-trip journey. Check the platform
             before departure for final bus assignments.
@@ -394,7 +394,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setPolicy('privacy')}
-              className="font-medium text-slate-400 transition hover:text-teal-300"
+              className="cursor-pointer font-medium text-slate-400 underline-offset-4 transition-colors hover:text-teal-400 hover:underline"
             >
               Privacy Notice
             </button>
@@ -404,7 +404,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setPolicy('terms')}
-              className="font-medium text-slate-400 transition hover:text-teal-300"
+              className="cursor-pointer font-medium text-slate-400 underline-offset-4 transition-colors hover:text-teal-400 hover:underline"
             >
               Terms of Use
             </button>

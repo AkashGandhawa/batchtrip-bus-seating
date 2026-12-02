@@ -77,19 +77,37 @@ export function useBusData() {
         .catch((err) => setError(errorMessage(err)))
     }
 
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') poll()
+    const refetchWhenVisible = () => {
+      if (document.visibilityState === 'visible') void refetch()
     }
 
+    const handleFocus = () => {
+      refetchWhenVisible()
+    }
+
+    const handleVisibilityChange = () => {
+      refetchWhenVisible()
+    }
+
+    const channel = supabase
+      .channel('public_seat_updates')
+      .on('broadcast', { event: 'seat_changed' }, () => {
+        void refetch()
+      })
+      .subscribe()
+
     const interval = window.setInterval(poll, POLL_INTERVAL_MS)
+    window.addEventListener('focus', handleFocus)
     document.addEventListener('visibilitychange', handleVisibilityChange)
 
     return () => {
       cancelled = true
       window.clearInterval(interval)
+      window.removeEventListener('focus', handleFocus)
       document.removeEventListener('visibilitychange', handleVisibilityChange)
+      void supabase.removeChannel(channel)
     }
-  }, [applyData])
+  }, [applyData, refetch])
 
   return { buses, reservations, loading, error, refetch }
 }

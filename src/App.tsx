@@ -287,13 +287,25 @@ export default function App() {
         ) : (
           <>
             <section className="mb-6">
-              <div className="mb-3 flex items-center justify-between gap-3">
+              <div className="mb-3 flex flex-wrap items-center justify-start gap-3">
                 <h2 className="text-xs font-semibold uppercase tracking-[0.18em] text-slate-400">
                   Select a bus
                 </h2>
-                <span className="text-xs text-slate-500">
-                  {buses.length} active {buses.length === 1 ? 'bus' : 'buses'}
-                </span>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs text-slate-500">
+                    {buses.length} active {buses.length === 1 ? 'bus' : 'buses'}
+                  </span>
+                  <span
+                    title="Seat availability updates automatically in real time"
+                    className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-0.5 text-xs font-medium text-emerald-300"
+                  >
+                    <span aria-hidden="true" className="relative flex h-2 w-2">
+                      <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                      <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-400" />
+                    </span>
+                    Live
+                  </span>
+                </div>
               </div>
               <div className="-mx-1 flex gap-2 overflow-x-auto px-1 pb-2">
                 {buses.map((bus, index) => {
@@ -335,11 +347,11 @@ export default function App() {
                         />
                         <span className="truncate">{bus.name}</span>
                       </span>
-                      <span className="mt-1 block truncate text-[11px] text-slate-500">
+                      <span className="mt-1 block truncate text-xs text-slate-400">
                         {bus.registration_number?.trim() || 'Registration pending'}
                       </span>
-                      <span className="mt-1 block text-[11px] text-slate-500">
-                        {available} / {total} available
+                      <span className="mt-2 block text-sm font-semibold text-slate-200 tabular-nums sm:text-base">
+                        <span className="font-bold text-white">{available}</span> / {total} available
                       </span>
                     </button>
                   )

@@ -195,7 +195,7 @@ export const createReceiptCanvas = (data: ReceiptData): HTMLCanvasElement => {
   strokeRoundedRect(ctx, 7, 7, WIDTH - 14, HEIGHT - 14, 21, '#1e293b', 2)
 
   setFont(ctx, 21, 700)
-  const heading = 'BATCH TRIP — '
+  const heading = 'HANTHANA BATCH TRIP — '
   const headingWidth = ctx.measureText(heading).width
   ctx.fillStyle = accent
   ctx.fillText(heading, margin, 66)

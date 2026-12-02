@@ -18,9 +18,12 @@ import {
 } from 'lucide-react'
 import {
   BUS_COLORS,
+  buildCustomBusTheme,
+  formatBusColorLabel,
   getBusColor,
   getBusColorOption,
   nextUnusedBusColor,
+  normalizeHexColor,
 } from '../lib/busColors'
 import {
   countBookableSeats,
@@ -70,34 +73,123 @@ type BusColorPickerProps = {
 }
 
 const BusColorPicker = ({ value, onChange }: BusColorPickerProps) => {
-  const selectedId = getBusColorOption(value)?.id
+  const preset = getBusColorOption(value)
+  const customHex = normalizeHexColor(value)
+  const customTheme = buildCustomBusTheme(customHex ?? '#14B8A6')
+  const [customText, setCustomText] = useState(customHex ?? '#14B8A6')
+
+  useEffect(() => {
+    if (customHex) setCustomText(customHex)
+  }, [customHex])
+
+  const commitCustom = (next: string) => {
+    const normalized = normalizeHexColor(next)
+    if (!normalized) return
+    setCustomText(normalized)
+    onChange(normalized)
+  }
+
+  const handleCustomTextChange = (next: string) => {
+    const trimmed = next.trim().toUpperCase()
+    const withHash = trimmed.startsWith('#') ? trimmed : `#${trimmed.replace(/^#+/, '')}`
+    const cleaned = `#${withHash.slice(1).replace(/[^0-9A-F]/g, '').slice(0, 6)}`
+    setCustomText(cleaned)
+    const normalized = normalizeHexColor(cleaned)
+    if (normalized) onChange(normalized)
+  }
 
   return (
-    <div className="flex flex-wrap gap-2">
-      {BUS_COLORS.map((color) => {
-        const selected = selectedId === color.id
-        return (
-          <button
-            key={color.id}
-            type="button"
-            aria-pressed={selected}
-            title={color.label}
-            onClick={() => onChange(color.id)}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1.5 text-[11px] transition ${
-              selected
-                ? 'border-slate-400 bg-slate-800 text-slate-100'
-                : 'border-slate-700 bg-slate-950 text-slate-400 hover:border-slate-500 hover:text-slate-200'
-            }`}
-          >
-            <span
-              aria-hidden="true"
-              style={{ backgroundColor: color.value }}
-              className={`h-3 w-3 rounded-full ${selected ? 'ring-2 ring-slate-100 ring-offset-1 ring-offset-slate-900' : ''}`}
+    <div className="space-y-3">
+      <div className="flex flex-wrap gap-2">
+        {BUS_COLORS.map((color) => {
+          const selected = preset?.id === color.id
+          return (
+            <button
+              key={color.id}
+              type="button"
+              aria-pressed={selected}
+              title={color.label}
+              onClick={() => onChange(color.id)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1.5 text-[11px] transition ${
+                selected
+                  ? 'border-slate-400 bg-slate-800 text-slate-100'
+                  : 'border-slate-700 bg-slate-950 text-slate-400 hover:border-slate-500 hover:text-slate-200'
+              }`}
+            >
+              <span
+                aria-hidden="true"
+                style={{ backgroundColor: color.value }}
+                className={`h-3 w-3 rounded-full ${selected ? 'ring-2 ring-slate-100 ring-offset-1 ring-offset-slate-900' : ''}`}
+              />
+              {color.label}
+            </button>
+          )
+        })}
+      </div>
+
+      <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="inline-flex cursor-pointer items-center gap-2 text-[11px] text-slate-300">
+            <input
+              type="color"
+              value={customHex ?? '#14B8A6'}
+              onChange={(event) => commitCustom(event.target.value)}
+              className="h-8 w-10 cursor-pointer rounded border border-slate-700 bg-transparent p-0.5"
+              aria-label="Pick custom bus color"
             />
-            {color.label}
-          </button>
-        )
-      })}
+            Custom Color
+          </label>
+          <input
+            type="text"
+            value={customText}
+            onChange={(event) => handleCustomTextChange(event.target.value)}
+            onBlur={() => {
+              const normalized = normalizeHexColor(customText)
+              if (normalized) setCustomText(normalized)
+              else if (customHex) setCustomText(customHex)
+            }}
+            placeholder="#RRGGBB"
+            inputMode="text"
+            autoComplete="off"
+            spellCheck={false}
+            className="w-28 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs uppercase tracking-wide text-slate-100 placeholder:text-slate-600 focus:border-teal-500 focus:outline-none"
+            aria-label="Custom bus hex color"
+          />
+          {customHex && !preset && (
+            <span className="text-[10px] text-teal-300">Custom hex active</span>
+          )}
+        </div>
+        <p className="mt-2 text-[10px] text-slate-500">
+          Use a preset or enter a 6-digit hex color. It is saved as uppercase <code>#RRGGBB</code>.
+        </p>
+
+        {customTheme && (
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <span className="text-[10px] uppercase tracking-wider text-slate-500">Preview</span>
+            <div
+              style={customTheme.selectedCardStyle}
+              className="relative min-w-36 overflow-hidden rounded-lg border border-slate-700 bg-slate-900 px-3 py-2"
+            >
+              <span
+                aria-hidden="true"
+                style={customTheme.topBarStyle}
+                className="absolute inset-x-0 top-0 h-1"
+              />
+              <span
+                style={customTheme.selectedTitleStyle}
+                className="flex items-center gap-2 text-[11px] font-semibold"
+              >
+                <span
+                  aria-hidden="true"
+                  style={customTheme.dotStyle}
+                  className="h-2 w-2 rounded-full"
+                />
+                Bus Title
+              </span>
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   )
 }
@@ -244,8 +336,7 @@ const formatDate = (value: string) => {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
 }
 
-const accentLabel = (color?: string | null) =>
-  getBusColorOption(color)?.label ?? (color?.trim() ? color.trim().toUpperCase() : 'Default')
+const accentLabel = (color?: string | null) => formatBusColorLabel(color)
 
 const readSavedMessages = (): SavedMessages => {
   try {
@@ -723,7 +814,10 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
       name: bus.name,
       registrationNumber: bus.registration_number ?? '',
       displayName: bus.display_name ?? '',
-      accentColor: getBusColorOption(bus.accent_color)?.id ?? nextUnusedBusColor(buses),
+      accentColor:
+        getBusColorOption(bus.accent_color)?.id ??
+        normalizeHexColor(bus.accent_color) ??
+        nextUnusedBusColor(buses),
     })
     setBusLayoutDraft(bus.layout_matrix.map((row) => row.map((cell) => ({ ...cell }))))
   }
@@ -736,12 +830,15 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
     setBusEditError(null)
     setActionError(null)
 
+    const normalizedAccent =
+      normalizeHexColor(busEdit.accentColor) ?? busEdit.accentColor
+
     const { error } = await supabase
       .from('buses')
       .update({
         registration_number: busEdit.registrationNumber.trim(),
         display_name: busEdit.displayName.trim() || busEdit.name,
-        accent_color: busEdit.accentColor,
+        accent_color: normalizedAccent,
         layout_matrix: busLayoutDraft ?? undefined,
       })
       .eq('id', busEdit.id)
@@ -1013,11 +1110,13 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
     setWorking(true)
     setBuilderError(null)
     setCreatedMessage(null)
+    const normalizedAccent = normalizeHexColor(builderAccentColor) ?? builderAccentColor
+
     const { error } = await supabase.from('buses').insert({
       name,
       registration_number: registrationNumber.trim(),
       display_name: displayName.trim() || name,
-      accent_color: builderAccentColor,
+      accent_color: normalizedAccent,
       layout_matrix: previewRows,
       is_active: true,
     })

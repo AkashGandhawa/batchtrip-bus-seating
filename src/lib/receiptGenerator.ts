@@ -1,4 +1,4 @@
-import { getBusColorOption } from './busColors'
+import { getBusColorTheme, normalizeHexColor } from './busColors'
 
 export type ReceiptBookingType = 'Single' | 'Couple'
 
@@ -30,7 +30,9 @@ const FONT_FAMILY = '"Inter", "Segoe UI", system-ui, -apple-system, sans-serif'
 const FALLBACK_ACCENT = '#14b8a6'
 
 const normalizeAccent = (value?: string | null) =>
-  getBusColorOption(value)?.value ?? FALLBACK_ACCENT
+  getBusColorTheme(value)?.receiptAccentHex ??
+  normalizeHexColor(value) ??
+  FALLBACK_ACCENT
 
 const withAlpha = (hex: string, alpha: number) => {
   const value = hex.slice(1)

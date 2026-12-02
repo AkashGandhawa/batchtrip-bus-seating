@@ -15,7 +15,7 @@ import BusSeatMap from './components/BusSeatMap'
 import PolicyModal from './components/PolicyModal'
 import type { PolicyKind } from './components/PolicyModal'
 import { useBusData } from './hooks/useBusData'
-import { getBusColorOptionForBus } from './lib/busColors'
+import { getBusColorThemeForBus } from './lib/busColors'
 import { getBookableSeatCount, isSeatCodeDisabled } from './lib/seatLayout'
 import {
   downloadReceipt,
@@ -336,8 +336,7 @@ export default function App() {
                   const bookedCount = bookedByBus.get(bus.id)?.size ?? 0
                   const available = Math.max(total - bookedCount, 0)
                   const isActive = bus.id === activeBus.id
-                  const accent = getBusColorOptionForBus(bus, index)
-                  const accentHex = accent.value
+                  const accent = getBusColorThemeForBus(bus, index)
 
                   return (
                     <button
@@ -347,25 +346,27 @@ export default function App() {
                         setActiveBusId(bus.id)
                         clearSelection()
                       }}
+                      style={isActive ? accent.selectedCardStyle : undefined}
                       className={`relative min-w-36 shrink-0 overflow-hidden rounded-xl border px-4 py-3 text-left transition ${
                         isActive
-                          ? `${accent.selectedCard} shadow-lg`
+                          ? `${accent.selectedCardClass} shadow-lg`
                           : 'border-slate-800 bg-slate-900 hover:border-slate-700 hover:bg-slate-900/70'
                       }`}
                     >
                       <span
                         aria-hidden="true"
-                        style={{ backgroundColor: accentHex }}
+                        style={accent.topBarStyle}
                         className={`absolute inset-x-0 top-0 h-1 w-full rounded-t ${accent.barClass}`}
                       />
                       <span
+                        style={isActive ? accent.selectedTitleStyle : undefined}
                         className={`flex items-center gap-2 text-sm font-semibold ${
-                          isActive ? accent.selectedText : 'text-slate-200'
+                          isActive ? accent.selectedTextClass : 'text-slate-200'
                         }`}
                       >
                         <span
                           aria-hidden="true"
-                          style={{ backgroundColor: accentHex }}
+                          style={accent.dotStyle}
                           className={`h-2 w-2 shrink-0 rounded-full ${accent.dotClass}`}
                         />
                         <span className="truncate">{bus.name}</span>

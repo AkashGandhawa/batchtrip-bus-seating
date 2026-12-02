@@ -180,7 +180,7 @@ const TEMPLATES: Record<
     },
     {
       id: 'row',
-      label: 'Luxury 2+2 Row',
+      label: 'Standard 2+2 Row',
       cells: [
         ...seats(2),
         { type: 'aisle', colSpan: 1 },
@@ -1141,14 +1141,27 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
               <p className="text-xs text-slate-500">Reservations and bus layouts</p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => void handleSignOut()}
-            className="inline-flex items-center gap-2 rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300 transition hover:border-teal-500/50 hover:text-teal-300"
-          >
-            <LogOut className="h-3.5 w-3.5" />
-            Sign Out
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              title="Total active seat bookings across all buses"
+              className="inline-flex items-center gap-1.5 rounded-full border border-slate-700 bg-slate-950 px-2.5 py-1 text-[11px] font-medium text-slate-300"
+            >
+              <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-slate-400" />
+              {adminReservationsLoading
+                ? 'Loading bookings…'
+                : `${adminReservations.length} total ${
+                    adminReservations.length === 1 ? 'booking' : 'bookings'
+                  }`}
+            </span>
+            <button
+              type="button"
+              onClick={() => void handleSignOut()}
+              className="inline-flex items-center gap-2 rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300 transition hover:border-teal-500/50 hover:text-teal-300"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              Sign Out
+            </button>
+          </div>
         </div>
 
         <div className="flex gap-2 border-b border-slate-800 px-5 py-3 sm:px-6">
@@ -1709,7 +1722,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                   <div className="inline-flex flex-wrap gap-1 rounded-lg border border-slate-800 bg-slate-900 p-1">
                     {([
                       ['standard', 'Standard 2+3 Coach · 6 columns'],
-                      ['luxury', 'Luxury 2+2 Coach · 5 columns'],
+                      ['luxury', 'Standard 2+2 Coach · 5 columns'],
                     ] as const).map(([mode, label]) => (
                       <button
                         key={mode}
@@ -1789,7 +1802,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                         >
                           {coachMode === 'standard'
                             ? 'Standard 54-Seat (2+3 + Rear Door)'
-                            : 'Luxury 43-Seat (2+2 + Rear Door)'}
+                            : 'Standard 43-Seat (2+2 + Rear Door)'}
                         </button>
                         <button
                           type="button"

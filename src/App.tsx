@@ -306,9 +306,17 @@ export default function App() {
                 <h2 className="text-xs font-semibold uppercase tracking-[0.18em] text-slate-400">
                   Select a bus
                 </h2>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <span className="text-xs text-slate-500">
                     {buses.length} active {buses.length === 1 ? 'bus' : 'buses'}
+                  </span>
+                  <span
+                    title="Total active seat bookings across all buses"
+                    className="inline-flex items-center gap-1.5 rounded-full border border-slate-700 bg-slate-900 px-2.5 py-0.5 text-xs font-medium text-slate-300"
+                  >
+                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-slate-400" />
+                    {reservations.length} total{' '}
+                    {reservations.length === 1 ? 'booking' : 'bookings'}
                   </span>
                   <span
                     title="Seat availability updates automatically in real time"

@@ -1,10 +1,13 @@
 export type CellType = 'seat' | 'aisle' | 'door' | 'driver'
+export type SeatDisableReason = 'backup'
 
 export interface LayoutCell {
   type: CellType
   colSpan: number
   seatCode?: string
   label?: string
+  disabled?: boolean
+  disabledReason?: SeatDisableReason
 }
 
 export interface Bus {

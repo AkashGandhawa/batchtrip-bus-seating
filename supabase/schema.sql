@@ -155,6 +155,19 @@ BEGIN
     ) THEN
       RAISE EXCEPTION 'Seat % is not available on this bus.', v_seat_code;
     END IF;
+
+    IF EXISTS (
+      SELECT 1
+      FROM public.buses AS b
+      CROSS JOIN LATERAL jsonb_array_elements(b.layout_matrix) WITH ORDINALITY AS layout_rows(row_json, row_ord)
+      CROSS JOIN LATERAL jsonb_array_elements(layout_rows.row_json) WITH ORDINALITY AS layout_cells(cell_json, cell_ord)
+      WHERE b.id = p_bus_id
+        AND layout_cells.cell_json ->> 'type' = 'seat'
+        AND layout_cells.cell_json ->> 'seatCode' = v_seat_code
+        AND COALESCE((layout_cells.cell_json ->> 'disabled')::boolean, false) = true
+    ) THEN
+      RAISE EXCEPTION 'One or more selected seats are disabled for backup or luggage use.';
+    END IF;
   END LOOP;
 
   IF jsonb_array_length(p_seats) = 2 THEN

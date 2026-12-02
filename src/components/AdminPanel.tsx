@@ -22,6 +22,13 @@ import {
   getBusColorOption,
   nextUnusedBusColor,
 } from '../lib/busColors'
+import {
+  countBookableSeats,
+  getRowSeatBlocks,
+  isSeatDisabled,
+  setBlockSeatStatus,
+  type SeatStatus,
+} from '../lib/seatLayout'
 import { downloadReceipt } from '../lib/receiptGenerator'
 import { supabase } from '../lib/supabase'
 import BookingTypeBadge from './BookingTypeBadge'
@@ -205,18 +212,16 @@ const cellsFor = (mode: CoachMode, id: TemplateId): LayoutCell[] =>
 const labelFor = (mode: CoachMode, id: TemplateId) =>
   TEMPLATES[mode].find((template) => template.id === id)?.label ?? id
 
-const countSeats = (rows: LayoutCell[][]) =>
-  rows.reduce(
-    (total, row) =>
-      total + row.filter((cell) => cell.type === 'seat' && cell.seatCode).length,
-    0,
-  )
+const countSeats = (rows: LayoutCell[][]) => countBookableSeats(rows)
 
 const seatCodesForBus = (bus: Bus) =>
   bus.layout_matrix.flatMap((row) =>
     row
-      .filter((cell) => cell.type === 'seat' && cell.seatCode)
-      .map((cell) => cell.seatCode as string),
+      .filter(
+        (cell): cell is LayoutCell & { seatCode: string } =>
+          cell.type === 'seat' && Boolean(cell.seatCode) && !isSeatDisabled(cell),
+      )
+      .map((cell) => cell.seatCode),
   )
 
 const assignSeatCodes = (rows: LayoutCell[][]): LayoutCell[][] => {
@@ -363,6 +368,8 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
   const [coachMode, setCoachMode] = useState<CoachMode>('standard')
   const [rowKinds, setRowKinds] = useState<TemplateId[]>([])
   const [rawRows, setRawRows] = useState<LayoutCell[][]>([])
+  const [defaultRearBlockStatus, setDefaultRearBlockStatus] =
+    useState<SeatStatus>('active')
   const [builderError, setBuilderError] = useState<string | null>(null)
   const [createdMessage, setCreatedMessage] = useState<string | null>(null)
   const [registrationNumber, setRegistrationNumber] = useState('')
@@ -370,6 +377,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
   const [accentColor, setAccentColor] = useState<string | null>(null)
   const [busEdit, setBusEdit] = useState<BusEditDraft | null>(null)
   const [busEditError, setBusEditError] = useState<string | null>(null)
+  const [busLayoutDraft, setBusLayoutDraft] = useState<LayoutCell[][] | null>(null)
   const [savedMessages, setSavedMessages] = useState<SavedMessages>(readSavedMessages)
   const [copiedMessageId, setCopiedMessageId] = useState<MessageId | null>(null)
   const [adminReservations, setAdminReservations] = useState<Reservation[]>([])
@@ -717,6 +725,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
       displayName: bus.display_name ?? '',
       accentColor: getBusColorOption(bus.accent_color)?.id ?? nextUnusedBusColor(buses),
     })
+    setBusLayoutDraft(bus.layout_matrix.map((row) => row.map((cell) => ({ ...cell }))))
   }
 
   const handleSaveBus = async (event: FormEvent<HTMLFormElement>) => {
@@ -733,6 +742,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
         registration_number: busEdit.registrationNumber.trim(),
         display_name: busEdit.displayName.trim() || busEdit.name,
         accent_color: busEdit.accentColor,
+        layout_matrix: busLayoutDraft ?? undefined,
       })
       .eq('id', busEdit.id)
 
@@ -744,7 +754,43 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
     }
 
     setBusEdit(null)
+    setBusLayoutDraft(null)
     await onRefresh()
+  }
+
+  const updateExistingBusBlockStatus = (
+    busId: string,
+    rowIndex: number,
+    blockStartCell: number,
+    blockEndCell: number,
+    status: SeatStatus,
+  ) => {
+    if (!busLayoutDraft || !busEdit || busEdit.id !== busId) return
+
+    const row = busLayoutDraft[rowIndex] ?? []
+    const block = getRowSeatBlocks(row, rowIndex).find(
+      (item) => item.startCell === blockStartCell && item.endCell === blockEndCell,
+    )
+    if (!block) return
+
+    if (status !== 'active') {
+      const reserved = reservedSeatsInBlock(busId, block.seatCodes)
+      if (reserved.length > 0) {
+        setBusEditError(
+          `Reserved: ${reserved.join(', ')} — cancel or move booking first.`,
+        )
+        return
+      }
+    }
+
+    setBusEditError(null)
+    setBusLayoutDraft((current) =>
+      current
+        ? assignSeatCodes(
+            setBlockSeatStatus(current, rowIndex, blockStartCell, blockEndCell, status),
+          )
+        : current,
+    )
   }
 
   const downloadReservationsCsv = (rows: Reservation[]) => {
@@ -818,8 +864,35 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
     setCoachMode(mode)
     setRowKinds([])
     setRawRows([])
+    setDefaultRearBlockStatus('active')
     setBuilderError(null)
     setCreatedMessage(null)
+  }
+
+  const createLayoutRows = (kinds: TemplateId[], rearStatus: SeatStatus) => {
+    const rows = kinds.map((kind) => cellsFor(coachMode, kind))
+    if (rearStatus === 'active') return assignSeatCodes(rows)
+
+    const rearRowIndex = kinds
+      .map((kind, index) => ({ kind, index }))
+      .filter((item) => item.kind === 'back')
+      .map((item) => item.index)
+      .pop()
+
+    if (rearRowIndex === undefined) return assignSeatCodes(rows)
+
+    const rearBlock = getRowSeatBlocks(rows[rearRowIndex], rearRowIndex)[0]
+    if (!rearBlock) return assignSeatCodes(rows)
+
+    return assignSeatCodes(
+      setBlockSeatStatus(
+        rows,
+        rearRowIndex,
+        rearBlock.startCell,
+        rearBlock.endCell,
+        rearStatus,
+      ),
+    )
   }
 
   const applyPreset = (preset: 'full' | 'empty') => {
@@ -828,6 +901,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
     if (preset === 'empty') {
       setRowKinds([])
       setRawRows([])
+      setDefaultRearBlockStatus('active')
       return
     }
     const kinds: TemplateId[] = [
@@ -837,20 +911,92 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
       'back',
     ]
     setRowKinds(kinds)
-    setRawRows(kinds.map((kind) => cellsFor(coachMode, kind)))
+    setRawRows(createLayoutRows(kinds, defaultRearBlockStatus))
     setBusName((current) => current || `Bus ${String(buses.length + 1).padStart(2, '0')}`)
   }
 
   const appendRow = (id: TemplateId) => {
     setRowKinds((current) => [...current, id])
-    setRawRows((current) => [...current, cellsFor(coachMode, id)])
+    setRawRows((current) => {
+      const next = [...current, cellsFor(coachMode, id)]
+      if (id === 'back' && defaultRearBlockStatus !== 'active') {
+        const rowIndex = next.length - 1
+        const block = getRowSeatBlocks(next[rowIndex], rowIndex)[0]
+        if (block) {
+          return assignSeatCodes(
+            setBlockSeatStatus(
+              next,
+              rowIndex,
+              block.startCell,
+              block.endCell,
+              defaultRearBlockStatus,
+            ),
+          )
+        }
+      }
+      return assignSeatCodes(next)
+    })
     setCreatedMessage(null)
   }
 
   const removeRow = (index: number) => {
     setRowKinds((current) => current.filter((_, position) => position !== index))
-    setRawRows((current) => current.filter((_, position) => position !== index))
+    setRawRows((current) =>
+      assignSeatCodes(current.filter((_, position) => position !== index)),
+    )
     setCreatedMessage(null)
+  }
+
+  const reservedSeatsInBlock = useCallback(
+    (busId: string, seatCodes: string[]) => {
+      const reserved = seatCodes.filter((seatCode) =>
+        adminReservations.some(
+          (reservation) => reservation.bus_id === busId && reservation.seat_code === seatCode,
+        ),
+      )
+      return reserved
+    },
+    [adminReservations],
+  )
+
+  const updateBlockStatus = (rowIndex: number, blockStartCell: number, blockEndCell: number, status: SeatStatus) => {
+    setBuilderError(null)
+    setCreatedMessage(null)
+    setRawRows((current) =>
+      assignSeatCodes(
+        setBlockSeatStatus(current, rowIndex, blockStartCell, blockEndCell, status),
+      ),
+    )
+  }
+
+  const toggleDefaultRearBlockStatus = () => {
+    const nextStatus: SeatStatus = defaultRearBlockStatus === 'active' ? 'backup' : 'active'
+
+    setDefaultRearBlockStatus(nextStatus)
+    setBuilderError(null)
+    setCreatedMessage(null)
+
+    const lastBackIndex = rowKinds
+      .map((kind, index) => ({ kind, index }))
+      .filter((item) => item.kind === 'back')
+      .map((item) => item.index)
+      .pop()
+
+    if (lastBackIndex === undefined) return
+
+    setRawRows((current) => {
+      const block = getRowSeatBlocks(current[lastBackIndex] ?? [], lastBackIndex)[0]
+      if (!block) return current
+      return assignSeatCodes(
+        setBlockSeatStatus(
+          current,
+          lastBackIndex,
+          block.startCell,
+          block.endCell,
+          nextStatus,
+        ),
+      )
+    })
   }
 
   const handleCreateBus = async () => {
@@ -1339,7 +1485,10 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                               type="button"
                               onClick={() => {
                                 setBusEditError(null)
-                                if (isEditing) setBusEdit(null)
+                                if (isEditing) {
+                                  setBusEdit(null)
+                                  setBusLayoutDraft(null)
+                                }
                                 else openBusEditor(bus)
                               }}
                               className="inline-flex items-center gap-1.5 rounded-lg border border-teal-500/40 px-2.5 py-1.5 text-[11px] text-teal-300 transition hover:bg-teal-500/10"
@@ -1392,7 +1541,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                                       registrationNumber: event.target.value,
                                     })
                                   }
-                                  placeholder="e.g. HB-01"
+                                  placeholder="e.g. NG-9999"
                                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100 focus:border-teal-500 focus:outline-none"
                                 />
                               </label>
@@ -1425,11 +1574,104 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                                 }
                               />
                             </div>
+
+                            <div className="rounded-xl border border-slate-800 bg-slate-950/50">
+                              <div className="border-b border-slate-800 px-3 py-2">
+                                <p className="text-[11px] text-slate-400">
+                                  Seat blocks · disable 2-seat or 3-seat benches independently
+                                </p>
+                              </div>
+                              <div className="max-h-60 space-y-2 overflow-y-auto p-2">
+                                {(busLayoutDraft ?? bus.layout_matrix).map((row, rowIndex) => {
+                                  const blocks = getRowSeatBlocks(row, rowIndex)
+                                  if (blocks.length === 0) return null
+                                  return (
+                                    <div
+                                      key={`${bus.id}-block-${rowIndex}`}
+                                      className="rounded-lg border border-slate-800 bg-slate-900 px-3 py-2"
+                                    >
+                                      <p className="text-[10px] uppercase tracking-wider text-slate-500">
+                                        Row {rowIndex + 1}
+                                      </p>
+                                      <div className="mt-2 flex flex-wrap gap-2">
+                                        {blocks.map((block) => {
+                                          const reserved = reservedSeatsInBlock(bus.id, block.seatCodes)
+                                          const hasReserved = reserved.length > 0
+                                          return (
+                                            <div
+                                              key={`${bus.id}-${rowIndex}-${block.startCell}`}
+                                              className="flex min-w-0 items-center gap-1.5 rounded-md border border-slate-800 bg-slate-950/70 px-2 py-1"
+                                            >
+                                              <span className="text-[10px] text-slate-500">
+                                                {block.side === 'left'
+                                                  ? 'Left'
+                                                  : block.side === 'right'
+                                                    ? 'Right'
+                                                    : 'Bench'}
+                                              </span>
+                                              <span className="text-[10px] font-medium text-slate-300">
+                                                {block.seatCodes.join(', ')}
+                                              </span>
+                                              <div className="ml-1 inline-flex overflow-hidden rounded border border-slate-700">
+                                                {(['active', 'backup'] as const).map((option) => {
+                                                  const disableBlocked =
+                                                    option !== 'active' && hasReserved
+                                                  return (
+                                                    <button
+                                                      key={option}
+                                                      type="button"
+                                                      title={
+                                                        disableBlocked
+                                                          ? `Reserved: ${reserved.join(', ')} — cancel or move booking first`
+                                                          : undefined
+                                                      }
+                                                      onClick={() =>
+                                                        updateExistingBusBlockStatus(
+                                                          bus.id,
+                                                          rowIndex,
+                                                          block.startCell,
+                                                          block.endCell,
+                                                          option,
+                                                        )
+                                                      }
+                                                      className={`px-1.5 py-0.5 text-[10px] font-medium transition ${
+                                                        block.status === option
+                                                          ? option === 'active'
+                                                            ? 'bg-slate-700 text-slate-100'
+                                                            : 'bg-amber-500/20 text-amber-300'
+                                                          : 'text-slate-500 hover:bg-slate-800 hover:text-slate-300'
+                                                      } ${
+                                                        disableBlocked
+                                                          ? 'cursor-not-allowed opacity-50'
+                                                          : ''
+                                                      }`}
+                                                    >
+                                                      {option === 'active' ? 'Active' : 'Backup'}
+                                                    </button>
+                                                  )
+                                                })}
+                                              </div>
+                                              {hasReserved && (
+                                                <span className="text-[10px] text-rose-300">
+                                                  Reserved: {reserved.join(', ')}
+                                                </span>
+                                              )}
+                                            </div>
+                                          )
+                                        })}
+                                      </div>
+                                    </div>
+                                  )
+                                })}
+                              </div>
+                            </div>
+
                             <div className="flex justify-end gap-2">
                               <button
                                 type="button"
                                 onClick={() => {
                                   setBusEdit(null)
+                                  setBusLayoutDraft(null)
                                   setBusEditError(null)
                                 }}
                                 className="rounded-lg border border-slate-700 px-3 py-1.5 text-[11px] text-slate-300 transition hover:bg-slate-800"
@@ -1557,6 +1799,25 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                           Custom Empty Bus
                         </button>
                       </div>
+                      <div className="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/60 p-2.5">
+                        <span className="text-[11px] text-slate-400">
+                          Rear bench default:
+                        </span>
+                        <button
+                          type="button"
+                          onClick={toggleDefaultRearBlockStatus}
+                          className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition ${
+                            defaultRearBlockStatus === 'active'
+                              ? 'border-slate-700 text-slate-300 hover:border-teal-500/50 hover:text-teal-300'
+                              : 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+                          }`}
+                        >
+                          {defaultRearBlockStatus === 'active' ? 'Active' : 'Backup / Luggage'}
+                        </button>
+                        <span className="text-[10px] text-slate-500">
+                          Applies to the rear bench block in presets and appended back rows.
+                        </span>
+                      </div>
                     </div>
 
                     <div>
@@ -1594,25 +1855,85 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                           Clear all rows
                         </button>
                       </div>
-                      <div className="max-h-52 space-y-1 overflow-y-auto p-2">
-                        {rowKinds.map((kind, index) => (
-                          <div
-                            key={`${kind}-${index}`}
-                            className="flex items-center justify-between gap-2 rounded-lg bg-slate-900 px-3 py-1.5"
-                          >
-                            <span className="text-[11px] text-slate-300">
-                              {index + 1}. {labelFor(coachMode, kind)}
-                            </span>
-                            <button
-                              type="button"
-                              aria-label={`Remove row ${index + 1}`}
-                              onClick={() => removeRow(index)}
-                              className="text-slate-500 transition hover:text-rose-300"
+                      <div className="max-h-72 space-y-2 overflow-y-auto p-2">
+                        {rawRows.map((row, rowIndex) => {
+                          const kind = rowKinds[rowIndex]
+                          const blocks = getRowSeatBlocks(row, rowIndex)
+                          return (
+                            <div
+                              key={`${kind ?? 'row'}-${rowIndex}`}
+                              className="rounded-lg border border-slate-800 bg-slate-900 px-3 py-2"
                             >
-                              <X className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-                        ))}
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[11px] text-slate-300">
+                                  {rowIndex + 1}. {kind ? labelFor(coachMode, kind) : 'Row'}
+                                </span>
+                                <button
+                                  type="button"
+                                  aria-label={`Remove row ${rowIndex + 1}`}
+                                  onClick={() => removeRow(rowIndex)}
+                                  className="text-slate-500 transition hover:text-rose-300"
+                                >
+                                  <X className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+
+                              {blocks.length > 0 ? (
+                                <div className="mt-2 flex flex-wrap gap-2">
+                                  {blocks.map((block) => {
+                                    const status = block.status
+                                    return (
+                                      <div
+                                        key={`${rowIndex}-${block.startCell}-${block.endCell}`}
+                                        className="flex min-w-0 items-center gap-1.5 rounded-md border border-slate-800 bg-slate-950/70 px-2 py-1"
+                                      >
+                                        <span className="text-[10px] text-slate-500">
+                                          {block.side === 'left'
+                                            ? 'Left'
+                                            : block.side === 'right'
+                                              ? 'Right'
+                                              : 'Bench'}
+                                        </span>
+                                        <span className="text-[10px] font-medium text-slate-300">
+                                          {block.seatCodes.join(', ')}
+                                        </span>
+                                        <div className="ml-1 inline-flex overflow-hidden rounded border border-slate-700">
+                                          {(['active', 'backup'] as const).map((option) => (
+                                            <button
+                                              key={option}
+                                              type="button"
+                                              onClick={() =>
+                                                updateBlockStatus(
+                                                  rowIndex,
+                                                  block.startCell,
+                                                  block.endCell,
+                                                  option,
+                                                )
+                                              }
+                                              className={`px-1.5 py-0.5 text-[10px] font-medium transition ${
+                                                status === option
+                                                  ? option === 'active'
+                                                    ? 'bg-slate-700 text-slate-100'
+                                                    : 'bg-amber-500/20 text-amber-300'
+                                                  : 'text-slate-500 hover:bg-slate-800 hover:text-slate-300'
+                                              }`}
+                                            >
+                                              {option === 'active' ? 'Active' : 'Backup'}
+                                            </button>
+                                          ))}
+                                        </div>
+                                      </div>
+                                    )
+                                  })}
+                                </div>
+                              ) : (
+                                <p className="mt-2 text-[10px] text-slate-500">
+                                  No seat blocks in this row.
+                                </p>
+                              )}
+                            </div>
+                          )
+                        })}
                         {rowKinds.length === 0 && (
                           <p className="px-2 py-4 text-center text-[11px] text-slate-500">
                             No rows yet — choose a preset or append a row template.

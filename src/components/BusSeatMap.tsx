@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
-import { Disc3, DoorOpen, Eye, EyeOff, Lock, X } from 'lucide-react'
+import { Disc3, DoorOpen, Eye, EyeOff, Lock, Shield, X } from 'lucide-react'
 import type { Bus, PublicReservation } from '../types/bus'
+import { getRowSeatBlocks, isSeatDisabled, normalizeSeatStatus } from '../lib/seatLayout'
 import BookingTypeBadge from './BookingTypeBadge'
 
 type BusSeatMapProps = {
@@ -77,11 +78,15 @@ export default function BusSeatMap({
   const [inspectedSeat, setInspectedSeat] = useState<string | null>(null)
 
   const seatPositions = useMemo(() => {
-    const positions = new Map<string, { row: number; cell: number }>()
+    const positions = new Map<string, { row: number; cell: number; disabled: boolean }>()
     bus.layout_matrix.forEach((row, rowIndex) => {
       row.forEach((cell, cellIndex) => {
         if (cell.type === 'seat' && cell.seatCode) {
-          positions.set(cell.seatCode, { row: rowIndex, cell: cellIndex })
+          positions.set(cell.seatCode, {
+            row: rowIndex,
+            cell: cellIndex,
+            disabled: isSeatDisabled(cell),
+          })
         }
       })
     })
@@ -105,19 +110,28 @@ export default function BusSeatMap({
 
     const first = selectedSeats[0]
     const origin = seatPositions.get(first)
-    if (!origin) return partners
+    if (!origin || origin.disabled) return partners
+
+    const originRow = bus.layout_matrix[origin.row] ?? []
+    const blocks = getRowSeatBlocks(originRow, origin.row)
+    const originBlock = blocks.find(
+      (block) => origin.cell >= block.startCell && origin.cell <= block.endCell,
+    )
+    if (!originBlock || originBlock.status !== 'active') return partners
 
     for (const [seatCode, position] of seatPositions) {
-      if (seatCode === first || bookedSeatsByCode[seatCode]) continue
+      if (seatCode === first || bookedSeatsByCode[seatCode] || position.disabled) continue
       if (
         position.row === origin.row &&
-        Math.abs(position.cell - origin.cell) === 1
+        Math.abs(position.cell - origin.cell) === 1 &&
+        position.cell >= originBlock.startCell &&
+        position.cell <= originBlock.endCell
       ) {
         partners.add(seatCode)
       }
     }
     return partners
-  }, [bookingMode, selectedSeats, bookedSeatsByCode, seatPositions])
+  }, [bookingMode, selectedSeats, bookedSeatsByCode, seatPositions, bus.layout_matrix])
 
   const tooltipSeat = inspectedSeat ?? hoveredSeat
   const tooltipReservation = tooltipSeat ? bookedSeatsByCode[tooltipSeat] : undefined
@@ -126,6 +140,9 @@ export default function BusSeatMap({
     : undefined
 
   const handleSeatClick = (seatCode: string) => {
+    const seat = seatPositions.get(seatCode)
+    if (seat?.disabled) return
+
     if (bookedSeatsByCode[seatCode]) {
       setInspectedSeat(seatCode)
       return
@@ -161,6 +178,7 @@ export default function BusSeatMap({
     { label: 'Available', swatch: 'border-slate-600 bg-slate-800' },
     { label: 'Selected', swatch: 'border-teal-400 bg-teal-500' },
     { label: 'Booked', swatch: 'border-rose-900 bg-rose-950/70' },
+    { label: 'Backup / Luggage', swatch: 'border-amber-900/50 bg-amber-950/40' },
     ...(bookingMode === 'couple'
       ? [
           {
@@ -260,6 +278,8 @@ export default function BusSeatMap({
                 const isCouple = reservation
                   ? (groupSizes.get(reservation.booking_group_id) ?? 0) > 1
                   : false
+                const disabledStatus = normalizeSeatStatus(cell)
+                const isDisabled = disabledStatus !== 'active'
 
                 return (
                   <div
@@ -281,25 +301,32 @@ export default function BusSeatMap({
                           current === seatCode ? null : current,
                         )
                       }
+                      disabled={isDisabled && !isBooked}
                       aria-label={
                         isBooked
                           ? `Seat ${seatCode} is booked. View booking details`
-                          : `Seat ${seatCode}`
+                          : isDisabled
+                            ? `Seat ${seatCode} is reserved for backup or luggage`
+                            : `Seat ${seatCode}`
                       }
                       aria-pressed={isSelected}
                       title={
                         isBooked
                           ? undefined
-                          : isValidPartner
-                            ? `Select ${seatCode} as partner seat`
-                            : `Seat ${seatCode}`
+                          : isDisabled
+                            ? `${seatCode} · Reserved for backup or luggage`
+                            : isValidPartner
+                              ? `Select ${seatCode} as partner seat`
+                              : `Seat ${seatCode}`
                       }
                       className={`flex h-12 w-full min-w-0 flex-col items-center justify-center overflow-hidden rounded-lg border text-[11px] font-semibold transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-400 ${
                         isBooked
                           ? 'cursor-help border-rose-900/60 bg-rose-950/70 text-rose-200/80'
-                          : isSelected
-                            ? 'border-teal-400 bg-teal-500 text-slate-950 shadow-lg shadow-teal-500/25'
-                            : 'border-slate-700 bg-slate-800 text-slate-300 hover:border-teal-500/60 hover:bg-teal-500/20 hover:text-teal-200'
+                          : isDisabled
+                            ? 'cursor-not-allowed border-amber-900/50 bg-amber-950/35 text-amber-300/80'
+                            : isSelected
+                              ? 'border-teal-400 bg-teal-500 text-slate-950 shadow-lg shadow-teal-500/25'
+                              : 'border-slate-700 bg-slate-800 text-slate-300 hover:border-teal-500/60 hover:bg-teal-500/20 hover:text-teal-200'
                       }`}
                     >
                       {isBooked ? (
@@ -315,10 +342,18 @@ export default function BusSeatMap({
                             </span>
                           )}
                         </>
+                      ) : isDisabled ? (
+                        <>
+                          <Shield className="mb-0.5 h-3 w-3 opacity-80" aria-hidden="true" />
+                          <span className="leading-none">{seatCode}</span>
+                          <span className="mt-0.5 max-w-full truncate text-[9px] font-medium uppercase tracking-wide leading-none opacity-80">
+                            Backup
+                          </span>
+                        </>
                       ) : (
                         <span className="truncate">{seatCode}</span>
                       )}
-                      {isValidPartner && !isSelected && (
+                      {isValidPartner && !isSelected && !isDisabled && (
                         <span
                           className="pointer-events-none absolute inset-0 animate-pulse rounded-lg ring-2 ring-teal-400/70"
                           aria-hidden="true"

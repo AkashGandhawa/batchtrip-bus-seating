@@ -16,6 +16,7 @@ import PolicyModal from './components/PolicyModal'
 import type { PolicyKind } from './components/PolicyModal'
 import { useBusData } from './hooks/useBusData'
 import { getBusColorOptionForBus } from './lib/busColors'
+import { getBookableSeatCount, isSeatCodeDisabled } from './lib/seatLayout'
 import {
   downloadReceipt,
   EXPRESSWAY_SAFETY_NOTICE,
@@ -87,13 +88,7 @@ export default function App() {
   const seatTotals = useMemo(() => {
     const totals = new Map<string, number>()
     for (const bus of buses) {
-      let count = 0
-      for (const row of bus.layout_matrix) {
-        for (const cell of row) {
-          if (cell.type === 'seat' && cell.seatCode) count += 1
-        }
-      }
-      totals.set(bus.id, count)
+      totals.set(bus.id, getBookableSeatCount(bus))
     }
     return totals
   }, [buses])
@@ -101,12 +96,15 @@ export default function App() {
   const bookedByBus = useMemo(() => {
     const map = new Map<string, Set<string>>()
     for (const reservation of reservations) {
+      if (isSeatCodeDisabled(buses.find((bus) => bus.id === reservation.bus_id)?.layout_matrix ?? [], reservation.seat_code)) {
+        continue
+      }
       const seats = map.get(reservation.bus_id) ?? new Set<string>()
       seats.add(reservation.seat_code)
       map.set(reservation.bus_id, seats)
     }
     return map
-  }, [reservations])
+  }, [reservations, buses])
 
   const bookedSeatsByCode = useMemo(() => {
     const seats: Record<string, PublicReservation> = {}
@@ -123,6 +121,14 @@ export default function App() {
     [selectedSeats, bookedSeatsByCode],
   )
 
+  const disabledSelectedSeats = useMemo(
+    () =>
+      selectedSeats.filter((seat) =>
+        activeBus ? isSeatCodeDisabled(activeBus.layout_matrix, seat) : false,
+      ),
+    [selectedSeats, activeBus],
+  )
+
   useEffect(() => {
     if (stolenSeats.length === 0) return
 
@@ -133,6 +139,15 @@ export default function App() {
 
     void applyConflict()
   }, [stolenSeats])
+
+  useEffect(() => {
+    if (disabledSelectedSeats.length === 0) return
+    setSelectedSeats((current) =>
+      current.filter((seat) =>
+        activeBus ? !isSeatCodeDisabled(activeBus.layout_matrix, seat) : true,
+      ),
+    )
+  }, [disabledSelectedSeats, activeBus])
 
   const normalizedLookupId = lookupId.trim().toUpperCase()
 

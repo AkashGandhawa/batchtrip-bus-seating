@@ -3,6 +3,7 @@ import { supabase } from '../lib/supabase'
 import type { Bus, PublicReservation } from '../types/bus'
 
 const POLL_INTERVAL_MS = 3_000
+const BUS_SELECT = 'id, name, registration_number, display_name, accent_color, layout_matrix, is_active, created_at'
 
 const errorMessage = (err: unknown) =>
   err instanceof Error ? err.message : 'Failed to load bus data.'
@@ -16,7 +17,7 @@ export function useBusData() {
   const applyData = useCallback(async () => {
     const { data: busRows, error: busesError } = await supabase
       .from('buses')
-      .select('*')
+      .select(BUS_SELECT)
       .eq('is_active', true)
       .order('name', { ascending: true })
 

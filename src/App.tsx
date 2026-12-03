@@ -85,6 +85,16 @@ export default function App() {
   const activeBus: Bus | null =
     buses.find((bus) => bus.id === activeBusId) ?? buses[0] ?? null
 
+  useEffect(() => {
+    if (buses.length === 0) {
+      if (activeBusId !== null) setActiveBusId(null)
+      return
+    }
+    if (!activeBusId || !buses.some((bus) => bus.id === activeBusId)) {
+      setActiveBusId(buses[0].id)
+    }
+  }, [buses, activeBusId])
+
   const seatTotals = useMemo(() => {
     const totals = new Map<string, number>()
     for (const bus of buses) {

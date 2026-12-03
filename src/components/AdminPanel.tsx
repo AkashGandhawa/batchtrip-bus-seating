@@ -6,6 +6,8 @@ import {
   Check,
   Copy,
   Download,
+  Eye,
+  EyeOff,
   Loader2,
   LogOut,
   MessageSquareText,
@@ -65,7 +67,11 @@ type BusEditDraft = {
   registrationNumber: string
   displayName: string
   accentColor: string
+  isActive: boolean
 }
+
+const BUS_SELECT =
+  'id, name, registration_number, display_name, accent_color, layout_matrix, is_active, created_at'
 
 type BusColorPickerProps = {
   value: string
@@ -466,11 +472,13 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
   const [registrationNumber, setRegistrationNumber] = useState('')
   const [displayName, setDisplayName] = useState('')
   const [accentColor, setAccentColor] = useState<string | null>(null)
+  const [builderIsActive, setBuilderIsActive] = useState(false)
   const [busEdit, setBusEdit] = useState<BusEditDraft | null>(null)
   const [busEditError, setBusEditError] = useState<string | null>(null)
   const [busLayoutDraft, setBusLayoutDraft] = useState<LayoutCell[][] | null>(null)
   const [savedMessages, setSavedMessages] = useState<SavedMessages>(readSavedMessages)
   const [copiedMessageId, setCopiedMessageId] = useState<MessageId | null>(null)
+  const [adminBuses, setAdminBuses] = useState<Bus[]>(buses)
   const [adminReservations, setAdminReservations] = useState<Reservation[]>([])
   const [adminReservationsLoading, setAdminReservationsLoading] = useState(false)
   const [purgeOpen, setPurgeOpen] = useState(false)
@@ -484,6 +492,18 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
       return
     }
     setAdminReservations((data ?? []) as Reservation[])
+  }, [])
+
+  const refreshAdminBuses = useCallback(async () => {
+    const { data, error } = await supabase
+      .from('buses')
+      .select(BUS_SELECT)
+      .order('name', { ascending: true })
+    if (error) {
+      setActionError(error.message)
+      return
+    }
+    setAdminBuses((data ?? []) as Bus[])
   }, [])
 
   useEffect(() => {
@@ -528,10 +548,15 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
     let cancelled = false
 
     const load = async () => {
-      const { data, error } = await supabase.from('reservations').select('*')
+      const [reservationsResult, busesResult] = await Promise.all([
+        supabase.from('reservations').select('*'),
+        supabase.from('buses').select(BUS_SELECT).order('name', { ascending: true }),
+      ])
       if (cancelled) return
-      if (error) setActionError(error.message)
-      else setAdminReservations((data ?? []) as Reservation[])
+      if (reservationsResult.error) setActionError(reservationsResult.error.message)
+      else setAdminReservations((reservationsResult.data ?? []) as Reservation[])
+      if (busesResult.error) setActionError(busesResult.error.message)
+      else setAdminBuses((busesResult.data ?? []) as Bus[])
       setAdminReservationsLoading(false)
     }
 
@@ -540,6 +565,10 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
       cancelled = true
     }
   }, [session])
+
+  useEffect(() => {
+    if (!session) setAdminBuses(buses)
+  }, [buses, session])
 
   const groupSizes = useMemo(() => {
     const counts = new Map<string, number>()
@@ -553,13 +582,13 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
   }, [adminReservations])
 
   const busNames = useMemo(
-    () => new Map(buses.map((bus) => [bus.id, bus.name])),
-    [buses],
+    () => new Map(adminBuses.map((bus) => [bus.id, bus.name])),
+    [adminBuses],
   )
 
   const busById = useMemo(
-    () => new Map(buses.map((bus) => [bus.id, bus])),
-    [buses],
+    () => new Map(adminBuses.map((bus) => [bus.id, bus])),
+    [adminBuses],
   )
 
   const reservationsByGroup = useMemo(() => {
@@ -572,7 +601,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
     return groups
   }, [adminReservations])
 
-  const activeBuses = useMemo(() => buses.filter((bus) => bus.is_active), [buses])
+  const activeBuses = useMemo(() => adminBuses.filter((bus) => bus.is_active), [adminBuses])
 
   const bookingsPerBus = useMemo(() => {
     const counts = new Map<string, number>()
@@ -622,7 +651,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
     : []
 
   const previewRows = useMemo(() => assignSeatCodes(rawRows), [rawRows])
-  const builderAccentColor = accentColor ?? nextUnusedBusColor(buses)
+  const builderAccentColor = accentColor ?? nextUnusedBusColor(adminBuses)
   const previewBus: Bus = {
     id: 'preview',
     name: busName.trim() || 'New Bus Preview',
@@ -630,13 +659,13 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
     display_name: displayName.trim(),
     accent_color: builderAccentColor,
     layout_matrix: previewRows,
-    is_active: true,
+    is_active: builderIsActive,
     created_at: '',
   }
 
   const liveMessages = useMemo(
-    () => buildMessages(buses, adminReservations),
-    [buses, adminReservations],
+    () => buildMessages(adminBuses, adminReservations),
+    [adminBuses, adminReservations],
   )
 
   const persistMessages = (next: SavedMessages) => {
@@ -711,7 +740,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
     }
 
     setPendingCancel(null)
-    await Promise.all([onRefresh(), refreshAdminReservations()])
+    await Promise.all([onRefresh(), refreshAdminReservations(), refreshAdminBuses()])
   }
 
   const openEditor = (reservation: Reservation) => {
@@ -791,7 +820,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
     }
 
     setEditing(null)
-    await Promise.all([onRefresh(), refreshAdminReservations()])
+    await Promise.all([onRefresh(), refreshAdminReservations(), refreshAdminBuses()])
   }
 
   const handleDeleteBus = async (bus: Bus) => {
@@ -803,7 +832,32 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
       setActionError(error.message)
       return
     }
-    await Promise.all([onRefresh(), refreshAdminReservations()])
+    await Promise.all([onRefresh(), refreshAdminReservations(), refreshAdminBuses()])
+  }
+
+  const handleToggleBusVisibility = async (bus: Bus) => {
+    const bookings = bookingsPerBus.get(bus.id) ?? 0
+    if (bus.is_active && bookings > 0) {
+      setActionError(
+        `Cannot hide: this bus already has ${bookings} active reservation${bookings === 1 ? '' : 's'}.`,
+      )
+      return
+    }
+
+    setWorking(true)
+    setActionError(null)
+    const { error } = await supabase
+      .from('buses')
+      .update({ is_active: !bus.is_active })
+      .eq('id', bus.id)
+    setWorking(false)
+
+    if (error) {
+      setActionError(error.message)
+      return
+    }
+
+    await Promise.all([onRefresh(), refreshAdminBuses()])
   }
 
   const openBusEditor = (bus: Bus) => {
@@ -817,7 +871,8 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
       accentColor:
         getBusColorOption(bus.accent_color)?.id ??
         normalizeHexColor(bus.accent_color) ??
-        nextUnusedBusColor(buses),
+        nextUnusedBusColor(adminBuses),
+      isActive: bus.is_active,
     })
     setBusLayoutDraft(bus.layout_matrix.map((row) => row.map((cell) => ({ ...cell }))))
   }
@@ -839,6 +894,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
         registration_number: busEdit.registrationNumber.trim(),
         display_name: busEdit.displayName.trim() || busEdit.name,
         accent_color: normalizedAccent,
+        is_active: busEdit.isActive,
         layout_matrix: busLayoutDraft ?? undefined,
       })
       .eq('id', busEdit.id)
@@ -852,7 +908,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
 
     setBusEdit(null)
     setBusLayoutDraft(null)
-    await onRefresh()
+    await Promise.all([onRefresh(), refreshAdminBuses()])
   }
 
   const updateExistingBusBlockStatus = (
@@ -945,7 +1001,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
       setPurgeSuccess(
         'All student reservation records have been purged. The final CSV manifest was downloaded before deletion.',
       )
-      await Promise.all([onRefresh(), refreshAdminReservations()])
+      await Promise.all([onRefresh(), refreshAdminReservations(), refreshAdminBuses()])
     } catch (error) {
       setActionError(
         error instanceof Error
@@ -1118,7 +1174,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
       display_name: displayName.trim() || name,
       accent_color: normalizedAccent,
       layout_matrix: previewRows,
-      is_active: true,
+      is_active: builderIsActive,
     })
     setWorking(false)
 
@@ -1127,14 +1183,17 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
       return
     }
 
-    setCreatedMessage(`${name} saved with ${countSeats(previewRows)} seats.`)
+    setCreatedMessage(
+      `${name} saved with ${countSeats(previewRows)} seats as ${builderIsActive ? 'Visible' : 'Hidden (Standby)'}.`,
+    )
     setBusName('')
     setRegistrationNumber('')
     setDisplayName('')
     setAccentColor(null)
+    setBuilderIsActive(false)
     setRowKinds([])
     setRawRows([])
-    await onRefresh()
+    await Promise.all([onRefresh(), refreshAdminBuses()])
   }
 
   if (authLoading) {
@@ -1557,9 +1616,15 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                   Existing Buses
                 </h3>
                 <div className="space-y-2">
-                  {buses.map((bus, index) => {
+                  {adminBuses.map((bus, index) => {
                     const bookings = bookingsPerBus.get(bus.id) ?? 0
                     const isEditing = busEdit?.id === bus.id
+                    const hideLocked = bus.is_active && bookings > 0
+                    const hideTitle = hideLocked
+                      ? `Cannot hide: this bus already has ${bookings} active reservation${bookings === 1 ? '' : 's'}.`
+                      : bus.is_active
+                        ? 'Hide bus from students'
+                        : 'Publish bus to students'
                     return (
                       <div
                         key={bus.id}
@@ -1573,13 +1638,22 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                               className="h-8 w-1.5 shrink-0 rounded-full"
                             />
                             <div className="min-w-0">
-                              <p className="text-sm font-medium text-slate-100">
-                                {bus.name}
-                                {!bus.is_active && (
-                                  <span className="ml-2 text-[10px] text-slate-500">
-                                    Inactive
-                                  </span>
-                                )}
+                              <p className="flex flex-wrap items-center gap-2 text-sm font-medium text-slate-100">
+                                <span className="truncate">{bus.name}</span>
+                                <span
+                                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                                    bus.is_active
+                                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                                      : 'border-amber-500/30 bg-amber-500/10 text-amber-300'
+                                  }`}
+                                >
+                                  {bus.is_active ? (
+                                    <Eye className="h-3 w-3" />
+                                  ) : (
+                                    <EyeOff className="h-3 w-3" />
+                                  )}
+                                  {bus.is_active ? 'Live / Visible' : 'Hidden / Standby'}
+                                </span>
                               </p>
                               <p className="truncate text-[11px] text-slate-500">
                                 {bus.display_name?.trim() || 'Display name not set'} ·{' '}
@@ -1593,6 +1667,20 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                             </div>
                           </div>
                           <div className="flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              disabled={working || (hideLocked && bus.is_active)}
+                              title={hideTitle}
+                              onClick={() => void handleToggleBusVisibility(bus)}
+                              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                                bus.is_active
+                                  ? 'border-amber-500/40 text-amber-300 hover:bg-amber-500/10'
+                                  : 'border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/10'
+                              }`}
+                            >
+                              {bus.is_active ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                              {bus.is_active ? 'Hide Bus' : 'Publish Bus'}
+                            </button>
                             <button
                               type="button"
                               onClick={() => {
@@ -1624,6 +1712,11 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                             </button>
                           </div>
                         </div>
+                        {hideLocked && (
+                          <p className="mt-2 text-[11px] text-amber-300/90">
+                            Cannot hide: this bus already has {bookings} active reservation{bookings === 1 ? '' : 's'}.
+                          </p>
+                        )}
 
                         {isEditing && busEdit && (
                           <form
@@ -1685,6 +1778,57 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                                   setBusEdit({ ...busEdit, accentColor: value })
                                 }
                               />
+                            </div>
+
+                            <div className="rounded-lg border border-slate-800 bg-slate-950/50 p-3">
+                              <span className="mb-2 block text-[11px] text-slate-400">
+                                Visibility
+                              </span>
+                              {(() => {
+                                const editBookings = bookingsPerBus.get(bus.id) ?? 0
+                                const hideLocked = bus.is_active && editBookings > 0
+                                return (
+                                  <>
+                                    <div className="flex flex-wrap gap-2">
+                                      <button
+                                        type="button"
+                                        disabled={hideLocked}
+                                        title={
+                                          hideLocked
+                                            ? `Cannot hide: this bus already has ${editBookings} active reservation${editBookings === 1 ? '' : 's'}.`
+                                            : 'Hide bus from students'
+                                        }
+                                        onClick={() => setBusEdit({ ...busEdit, isActive: false })}
+                                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                                          !busEdit.isActive
+                                            ? 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+                                            : 'border-slate-700 text-slate-400 hover:border-slate-500 hover:text-slate-200'
+                                        }`}
+                                      >
+                                        <EyeOff className="h-3.5 w-3.5" />
+                                        Hidden (Standby)
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setBusEdit({ ...busEdit, isActive: true })}
+                                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] transition ${
+                                          busEdit.isActive
+                                            ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                                            : 'border-slate-700 text-slate-400 hover:border-slate-500 hover:text-slate-200'
+                                        }`}
+                                      >
+                                        <Eye className="h-3.5 w-3.5" />
+                                        Visible (Live)
+                                      </button>
+                                    </div>
+                                    {hideLocked && (
+                                      <p className="mt-2 text-[10px] text-amber-300/90">
+                                        Cannot hide: this bus already has {editBookings} active reservation{editBookings === 1 ? '' : 's'}.
+                                      </p>
+                                    )}
+                                  </>
+                                )
+                              })()}
                             </div>
 
                             <div className="rounded-xl border border-slate-800 bg-slate-950/50">
@@ -1887,6 +2031,41 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                         />
                         <p className="mt-2 text-[10px] text-slate-500">
                           Defaults to the next unused color until you choose one.
+                        </p>
+                      </div>
+
+                      <div className="sm:col-span-3 rounded-lg border border-slate-800 bg-slate-950/50 p-3">
+                        <span className="mb-2 block text-xs text-slate-400">
+                          Visibility
+                        </span>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setBuilderIsActive(false)}
+                            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[11px] transition ${
+                              !builderIsActive
+                                ? 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+                                : 'border-slate-700 text-slate-400 hover:border-slate-500 hover:text-slate-200'
+                            }`}
+                          >
+                            <EyeOff className="h-3.5 w-3.5" />
+                            Hidden (Standby — prepare now, publish on demand)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setBuilderIsActive(true)}
+                            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[11px] transition ${
+                              builderIsActive
+                                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                                : 'border-slate-700 text-slate-400 hover:border-slate-500 hover:text-slate-200'
+                            }`}
+                          >
+                            <Eye className="h-3.5 w-3.5" />
+                            Visible (Publish immediately)
+                          </button>
+                        </div>
+                        <p className="mt-2 text-[10px] text-slate-500">
+                          Hidden buses stay in Admin until you publish them; students only see visible buses.
                         </p>
                       </div>
                     </div>

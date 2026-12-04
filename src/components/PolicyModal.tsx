@@ -16,7 +16,7 @@ const POLICIES = {
     intro:
       'We keep reservation data minimal and use it only to run this batch trip safely.',
     points: [
-      'We collect each student’s Full Name and University Index Number when a seat is reserved.',
+      'We collect each student’s Full Name and Index Number when a seat is reserved.',
       'That information is used solely for batch trip bus seat allocation and attendance manifests.',
       'Student names appear on the seat map so friends can coordinate seating. Index numbers are masked from public endpoints and are accessible only to trip organizers and via exact-match personal lookup.',
       'All reservation records will be deleted after the trip concludes.',

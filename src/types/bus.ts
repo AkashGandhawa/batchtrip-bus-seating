@@ -1,5 +1,6 @@
 export type CellType = 'seat' | 'aisle' | 'door' | 'driver'
 export type SeatDisableReason = 'backup'
+export type BookingType = 'single' | 'couple' | 'group'
 
 export interface LayoutCell {
   type: CellType
@@ -28,6 +29,7 @@ export interface Reservation {
   student_id: string
   student_name: string
   booking_group_id: string
+  booking_type: BookingType
   created_at: string
 }
 
@@ -37,4 +39,10 @@ export interface SeatBookingInput {
   seat_code: string
   student_id: string
   student_name: string
+}
+
+export interface BookingSettings {
+  id: number
+  group_min_seats: number
+  group_max_seats: number | null
 }

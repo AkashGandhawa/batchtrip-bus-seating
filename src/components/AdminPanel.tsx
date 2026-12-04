@@ -16,6 +16,7 @@ import {
   RotateCcw,
   ShieldCheck,
   Trash2,
+  Users,
   X,
 } from 'lucide-react'
 import {
@@ -34,11 +35,11 @@ import {
   setBlockSeatStatus,
   type SeatStatus,
 } from '../lib/seatLayout'
-import { downloadReceipt } from '../lib/receiptGenerator'
+import { downloadReceipt, generateGroupReceiptPng } from '../lib/receiptGenerator'
 import { supabase } from '../lib/supabase'
 import BookingTypeBadge from './BookingTypeBadge'
 import BusSeatMap from './BusSeatMap'
-import type { Bus, LayoutCell, Reservation } from '../types/bus'
+import type { BookingType, Bus, LayoutCell, Reservation } from '../types/bus'
 
 type AdminPanelProps = {
   onClose: () => void
@@ -72,6 +73,15 @@ type BusEditDraft = {
 
 const BUS_SELECT =
   'id, name, registration_number, display_name, accent_color, layout_matrix, is_active, created_at'
+
+// A booking group is classified purely by how many reservations share its
+// booking_group_id across the FULL dataset. The stored booking_type column is
+// not trusted here: older group bookings were persisted as 'couple'.
+const bookingTypeForGroupSize = (groupSize: number): BookingType =>
+  groupSize >= 3 ? 'group' : groupSize === 2 ? 'couple' : 'single'
+
+const bookingTypeLabel = (type: BookingType): 'Single' | 'Couple' | 'Group' =>
+  type === 'group' ? 'Group' : type === 'couple' ? 'Couple' : 'Single'
 
 type BusColorPickerProps = {
   value: string
@@ -411,6 +421,7 @@ const buildMessages = (buses: Bus[], reservations: Reservation[]) => {
       'Selection modes:',
       '• Single — 1 seat for 1 student.',
       '• Couple — 2 adjacent seats in the same row for 2 students.',
+      '• Group — 3+ seats for a group (leader + members).',
       '',
       'Each Index Number can book only once. Please check your name and index before confirming.',
       '',
@@ -481,6 +492,11 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
   const [adminBuses, setAdminBuses] = useState<Bus[]>(buses)
   const [adminReservations, setAdminReservations] = useState<Reservation[]>([])
   const [adminReservationsLoading, setAdminReservationsLoading] = useState(false)
+  const [bookingSettings, setBookingSettings] = useState({ group_min_seats: 3, group_max_seats: null as number | null })
+  const [settingsMode, setSettingsMode] = useState<'full' | 'fixed'>('full')
+  const [settingsFixedMax, setSettingsFixedMax] = useState(5)
+  const [settingsSaving, setSettingsSaving] = useState(false)
+  const [settingsMessage, setSettingsMessage] = useState<string | null>(null)
   const [purgeOpen, setPurgeOpen] = useState(false)
   const [purgeConfirmText, setPurgeConfirmText] = useState('')
   const [purgeSuccess, setPurgeSuccess] = useState<string | null>(null)
@@ -504,6 +520,19 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
       return
     }
     setAdminBuses((data ?? []) as Bus[])
+  }, [])
+
+  const refreshBookingSettings = useCallback(async () => {
+    const { data, error } = await supabase
+      .from('booking_settings')
+      .select('id, group_min_seats, group_max_seats')
+      .eq('id', 1)
+      .maybeSingle()
+    if (error) { setActionError(error.message); return }
+    const s = data ?? { id: 1, group_min_seats: 3, group_max_seats: null }
+    setBookingSettings({ group_min_seats: s.group_min_seats ?? 3, group_max_seats: s.group_max_seats ?? null })
+    setSettingsMode(s.group_max_seats === null ? 'full' : 'fixed')
+    setSettingsFixedMax(s.group_max_seats ?? 5)
   }, [])
 
   useEffect(() => {
@@ -548,15 +577,22 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
     let cancelled = false
 
     const load = async () => {
-      const [reservationsResult, busesResult] = await Promise.all([
+      const [reservationsResult, busesResult, settingsResult] = await Promise.all([
         supabase.from('reservations').select('*'),
         supabase.from('buses').select(BUS_SELECT).order('name', { ascending: true }),
+        supabase.from('booking_settings').select('id, group_min_seats, group_max_seats').eq('id', 1).maybeSingle(),
       ])
       if (cancelled) return
       if (reservationsResult.error) setActionError(reservationsResult.error.message)
       else setAdminReservations((reservationsResult.data ?? []) as Reservation[])
       if (busesResult.error) setActionError(busesResult.error.message)
       else setAdminBuses((busesResult.data ?? []) as Bus[])
+      if (!settingsResult.error && settingsResult.data) {
+        const s = settingsResult.data
+        setBookingSettings({ group_min_seats: s.group_min_seats ?? 3, group_max_seats: s.group_max_seats ?? null })
+        setSettingsMode(s.group_max_seats === null ? 'full' : 'fixed')
+        setSettingsFixedMax(s.group_max_seats ?? 5)
+      }
       setAdminReservationsLoading(false)
     }
 
@@ -580,6 +616,15 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
     }
     return counts
   }, [adminReservations])
+
+  // Single source of truth for the table, the cancel dialog and the CSV export.
+  // It always reads the full-dataset group size, so filtering the table can
+  // never turn a 3-seat group into a couple or a single.
+  const bookingTypeFor = useCallback(
+    (reservation: Reservation): BookingType =>
+      bookingTypeForGroupSize(groupSizes.get(reservation.booking_group_id) ?? 1),
+    [groupSizes],
+  )
 
   const busNames = useMemo(
     () => new Map(adminBuses.map((bus) => [bus.id, bus.name])),
@@ -716,6 +761,22 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
     setSession(data.session)
     setPassword('')
     setAuthLoading(false)
+  }
+
+  const handleSaveSettings = async () => {
+    setSettingsSaving(true)
+    setSettingsMessage(null)
+    setActionError(null)
+    const group_max_seats = settingsMode === 'full' ? null : Math.max(3, Math.trunc(settingsFixedMax))
+    const { error } = await supabase
+      .from('booking_settings')
+      .update({ group_max_seats, group_min_seats: 3, updated_at: new Date().toISOString() })
+      .eq('id', 1)
+    setSettingsSaving(false)
+    if (error) { setActionError(error.message); return }
+    setBookingSettings({ group_min_seats: 3, group_max_seats })
+    setSettingsMessage(group_max_seats === null ? 'Group max set to full bus capacity.' : `Group max set to ${group_max_seats} seats.`)
+    await refreshBookingSettings()
   }
 
   const handleSignOut = async () => {
@@ -947,7 +1008,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
   }
 
   const downloadReservationsCsv = (rows: Reservation[]) => {
-    const header = ['Bus', 'Seat', 'Student Name', 'Index Number', 'Type', 'Booked At']
+    const header = ['Bus', 'Seat', 'Student Name', 'Index Number', 'Booking Type', 'Booked At']
     const escape = (value: string) => `"${value.replaceAll('"', '""')}"`
     const lines = rows.map((reservation) =>
       [
@@ -955,7 +1016,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
         reservation.seat_code,
         reservation.student_name,
         reservation.student_id,
-        (groupSizes.get(reservation.booking_group_id) ?? 0) > 1 ? 'Couple' : 'Single',
+        bookingTypeLabel(bookingTypeFor(reservation)),
         formatDate(reservation.created_at),
       ]
         .map(escape)
@@ -1006,7 +1067,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
       setActionError(
         error instanceof Error
           ? error.message
-          : 'The final CSV manifest could not be downloaded. No reservations were deleted.',
+          : 'The final CSV report could not be downloaded. No reservations were deleted.',
       )
     } finally {
       setWorking(false)
@@ -1436,7 +1497,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                         reservationsByGroup.get(reservation.booking_group_id) ?? [
                           reservation,
                         ]
-                      const isCouple = group.length > 1
+                      const bookingType = bookingTypeFor(reservation)
                       const bus = busById.get(reservation.bus_id)
                       return (
                         <tr key={reservation.id} className="hover:bg-slate-800/40">
@@ -1455,7 +1516,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                             {reservation.student_id}
                           </td>
                           <td className="px-3 py-2.5">
-                            <BookingTypeBadge isCouple={isCouple} compact />
+                            <BookingTypeBadge bookingType={bookingType} compact />
                           </td>
                           <td className="whitespace-nowrap px-3 py-2.5 text-slate-400">
                             {formatDate(reservation.created_at)}
@@ -1464,18 +1525,21 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                             <div className="flex flex-wrap gap-1.5">
                               <button
                                 type="button"
-                                title="Download receipt image"
+                                title="Download individual receipt"
                                 onClick={() =>
                                   downloadReceipt({
                                     busName: bus?.name ?? 'Unknown Bus',
                                     registrationNumber: bus?.registration_number,
                                     busAccentHex: bus?.accent_color,
-                                    bookingType: isCouple ? 'Couple' : 'Single',
-                                    seats: group.map((item) => ({
-                                      seatCode: item.seat_code,
-                                      studentName: item.student_name,
-                                      studentId: item.student_id,
-                                    })),
+                                    bookingType: bookingTypeLabel(bookingType),
+                                    bookingGroupId: reservation.booking_group_id,
+                                    seats: [
+                                      {
+                                        seatCode: reservation.seat_code,
+                                        studentName: reservation.student_name,
+                                        studentId: reservation.student_id,
+                                      },
+                                    ],
                                     bookedAt: reservation.created_at,
                                   })
                                 }
@@ -1484,6 +1548,32 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                                 <Download className="h-3 w-3" />
                                 Receipt
                               </button>
+                              {bookingType === 'group' && (
+                                <button
+                                  type="button"
+                                  title="Download combined group receipt"
+                                  onClick={() =>
+                                    generateGroupReceiptPng({
+                                      busName: bus?.name ?? 'Unknown Bus',
+                                      registrationNumber: bus?.registration_number,
+                                      busAccentHex: bus?.accent_color,
+                                      bookingType: 'Group',
+                                      bookingGroupId: reservation.booking_group_id,
+                                      groupLeaderName: group[0]?.student_name,
+                                      seats: group.map((item) => ({
+                                        seatCode: item.seat_code,
+                                        studentName: item.student_name,
+                                        studentId: item.student_id,
+                                      })),
+                                      bookedAt: reservation.created_at,
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-md border border-red-500/40 px-2 py-1 text-[11px] text-red-300 transition hover:bg-red-500/10"
+                                >
+                                  <Users className="h-3 w-3" />
+                                  Group
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => openEditor(reservation)}
@@ -1611,6 +1701,65 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
             </div>
           ) : (
             <div className="space-y-6">
+              <section className="rounded-xl border border-slate-800 bg-slate-950/50 p-4">
+                <h3 className="text-sm font-semibold text-slate-100">Group Booking Settings</h3>
+                <p className="mt-1 text-xs text-slate-400">
+                  Control how many seats a public group booking can include. Minimum is always 3.
+                </p>
+                <div className="mt-4 space-y-3">
+                  <label className="flex items-start gap-2 text-xs text-slate-300">
+                    <input
+                      type="radio"
+                      name="group-max-mode"
+                      checked={settingsMode === 'full'}
+                      onChange={() => setSettingsMode('full')}
+                      className="mt-0.5 accent-teal-500"
+                    />
+                    <span>
+                      <span className="font-medium text-slate-100">Full Available Bus Capacity</span>
+                      <span className="block text-slate-500">Group max follows remaining available seats on the selected bus.</span>
+                    </span>
+                  </label>
+                  <label className="flex items-start gap-2 text-xs text-slate-300">
+                    <input
+                      type="radio"
+                      name="group-max-mode"
+                      checked={settingsMode === 'fixed'}
+                      onChange={() => setSettingsMode('fixed')}
+                      className="mt-0.5 accent-teal-500"
+                    />
+                    <span className="flex-1">
+                      <span className="font-medium text-slate-100">Fixed Maximum Seats</span>
+                      <span className="block text-slate-500">Set a hard cap, e.g. 5, 6, or 8.</span>
+                      {settingsMode === 'fixed' && (
+                        <input
+                          type="number"
+                          min={3}
+                          value={settingsFixedMax}
+                          onChange={(e) => setSettingsFixedMax(Math.max(3, Number(e.target.value) || 3))}
+                          className="mt-2 w-32 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-teal-500 focus:outline-none"
+                        />
+                      )}
+                    </span>
+                  </label>
+                </div>
+                <div className="mt-4 flex items-center gap-3">
+                  <button
+                    type="button"
+                    disabled={settingsSaving}
+                    onClick={() => void handleSaveSettings()}
+                    className="inline-flex items-center gap-2 rounded-lg bg-teal-500 px-4 py-2 text-xs font-semibold text-slate-950 transition hover:bg-teal-400 disabled:opacity-60"
+                  >
+                    {settingsSaving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+                    Save Group Settings
+                  </button>
+                  {settingsMessage && <span className="text-xs text-teal-300">{settingsMessage}</span>}
+                </div>
+                <p className="mt-2 text-[11px] text-slate-500">
+                  Current: {bookingSettings.group_max_seats === null ? 'full bus capacity' : `${bookingSettings.group_max_seats} seats max`}.
+                </p>
+              </section>
+
               <section>
                 <h3 className="mb-3 text-xs font-semibold uppercase tracking-[0.18em] text-slate-400">
                   Existing Buses
@@ -2293,7 +2442,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
             </p>
             {(groupSizes.get(pendingCancel.booking_group_id) ?? 0) > 1 && (
               <p className="mt-3 rounded-lg border border-amber-800/50 bg-amber-950/30 px-3 py-2 text-xs text-amber-200">
-                This seat is part of a couple booking. Choose whether to cancel only this
+                This seat is part of a {bookingTypeFor(pendingCancel) === 'group' ? 'group' : 'couple'} booking. Choose whether to cancel only this
                 seat or the entire group.
               </p>
             )}
@@ -2313,7 +2462,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                   onClick={() => handleCancelReservation(true)}
                   className="rounded-lg bg-rose-800 px-3 py-2 text-xs font-medium text-rose-100 transition hover:bg-rose-700 disabled:opacity-50"
                 >
-                  Cancel Entire Couple Group
+                  Cancel Entire Group
                 </button>
               )}
               <button
@@ -2478,8 +2627,8 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                     Purge all student reservation records?
                   </h3>
                   <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
-                    The final CSV manifest will be downloaded first, then every row in{' '}
-                    <span className="font-mono text-rose-300">reservations</span> will be
+                    The final CSV report will be downloaded first, then every exising{' '}
+                    <span className="font-mono text-rose-300">reservation record</span> will be
                     deleted.
                   </p>
                 </div>

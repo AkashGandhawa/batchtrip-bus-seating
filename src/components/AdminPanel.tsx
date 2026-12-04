@@ -14,6 +14,7 @@ import {
   MessageSquareText,
   Pencil,
   Plus,
+  Printer,
   RotateCcw,
   ShieldCheck,
   Trash2,
@@ -37,6 +38,7 @@ import {
   type SeatStatus,
 } from '../lib/seatLayout'
 import { downloadReceipt, generateGroupReceiptPng } from '../lib/receiptGenerator'
+import { openPrintableBusReport } from '../lib/printableManifest'
 import { supabase } from '../lib/supabase'
 import BookingTypeBadge from './BookingTypeBadge'
 import BusSeatMap from './BusSeatMap'
@@ -1158,6 +1160,19 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
     downloadReservationsCsv(filteredReservations)
   }
 
+  const handlePrintReport = () => {
+    const opened = openPrintableBusReport({
+      buses: adminBuses.length > 0 ? adminBuses : buses,
+      reservations: adminReservations,
+      busFilter,
+    })
+    if (!opened) {
+      setActionError(
+        'Unable to open the attendance print preview. Please allow pop-ups for this site and try again.',
+      )
+    }
+  }
+
   const handlePurgeAllReservations = async () => {
     if (working || purgeConfirmText.trim() !== 'DELETE ALL') return
 
@@ -1638,6 +1653,15 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                 >
                   <Download className="h-3.5 w-3.5" />
                   Export CSV
+                </button>
+                <button
+                  type="button"
+                  onClick={handlePrintReport}
+                  title="Open a printable one-page-per-bus attendance sheet"
+                  className="inline-flex items-center gap-2 rounded-lg border border-slate-600 bg-slate-800/70 px-3 py-2 text-xs font-medium text-slate-200 transition hover:border-teal-500/50 hover:bg-slate-800 hover:text-teal-200"
+                >
+                  <Printer className="h-3.5 w-3.5" />
+                  Print Report
                 </button>
               </div>
 

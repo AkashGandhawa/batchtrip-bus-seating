@@ -317,7 +317,7 @@ export default function BookingPanel({
       setError({
         key: signature,
         message: conflict
-          ? 'One or more selected seats were just booked by someone else. Your passenger details are safe — pick another available seat for the highlighted passenger(s).'
+          ? 'One or more selected seats were just booked by someone else. Pick another available seat for the highlighted passenger(s).'
           : rpcError.message,
       })
       startSubmitCooldown()

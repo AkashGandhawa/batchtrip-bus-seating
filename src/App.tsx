@@ -724,7 +724,7 @@ export default function App() {
 
       {lookupOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-start justify-center bg-slate-950/80 px-4 pt-24 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm"
           onClick={() => setLookupOpen(false)}
         >
           <div
@@ -732,43 +732,45 @@ export default function App() {
             aria-modal="true"
             aria-label="Check your booking"
             onClick={(event) => event.stopPropagation()}
-            className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl shadow-black/60"
+            className="flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl shadow-black/60"
           >
-            <div className="mb-5 flex items-start justify-between gap-4">
-              <div>
-                <h2 className="text-base font-semibold text-slate-100">
-                  Check your booking
-                </h2>
-                <p className="mt-1 text-xs text-slate-500">
-                  Enter the index number you used when reserving.
-                </p>
+            <div className="shrink-0 border-b border-slate-800/80 px-6 pb-4 pt-5">
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <h2 className="text-base font-semibold text-slate-100">
+                    Check your booking
+                  </h2>
+                  <p className="mt-1 text-xs text-slate-500">
+                    Enter the index number you used when reserving.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  aria-label="Close"
+                  onClick={() => setLookupOpen(false)}
+                  className="rounded-lg p-1 text-slate-500 transition hover:bg-slate-800 hover:text-slate-200"
+                >
+                  <X className="h-4 w-4" />
+                </button>
               </div>
-              <button
-                type="button"
-                aria-label="Close"
-                onClick={() => setLookupOpen(false)}
-                className="rounded-lg p-1 text-slate-500 transition hover:bg-slate-800 hover:text-slate-200"
-              >
-                <X className="h-4 w-4" />
-              </button>
+
+              <label className="mt-4 block">
+                <span className="mb-1 block text-xs text-slate-400">Index Number</span>
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
+                  <input
+                    type="text"
+                    value={lookupId}
+                    onChange={(event) => updateLookupId(event.target.value)}
+                    placeholder="e.g. 240000X"
+                    autoComplete="off"
+                    className="w-full rounded-lg border border-slate-700 bg-slate-950 py-2.5 pl-10 pr-3 text-sm font-medium uppercase tracking-wide text-slate-100 placeholder:text-slate-600 focus:border-teal-500 focus:outline-none focus:ring-1 focus:ring-teal-500/40"
+                  />
+                </div>
+              </label>
             </div>
 
-            <label className="block">
-              <span className="mb-1 block text-xs text-slate-400">Index Number</span>
-              <div className="relative">
-                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
-                <input
-                  type="text"
-                  value={lookupId}
-                  onChange={(event) => updateLookupId(event.target.value)}
-                  placeholder="e.g. 240000X"
-                  autoComplete="off"
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 py-2.5 pl-10 pr-3 text-sm font-medium uppercase tracking-wide text-slate-100 placeholder:text-slate-600 focus:border-teal-500 focus:outline-none focus:ring-1 focus:ring-teal-500/40"
-                />
-              </div>
-            </label>
-
-            <div className="mt-5">
+            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain py-4 pl-6 pr-5">
               {!normalizedLookupId ? (
                 <p className="rounded-lg border border-dashed border-slate-700 px-3 py-4 text-center text-xs text-slate-500">
                   Your booking details will appear here.
@@ -844,33 +846,6 @@ export default function App() {
                     <Shield className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-300" />
                     <span>{EXPRESSWAY_SAFETY_NOTICE}</span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      downloadReceipt({
-                        busName: lookupBus?.name ?? 'Unknown bus',
-                        registrationNumber: lookupBus?.registration_number,
-                        busAccentHex: lookupBus?.accent_color,
-                        bookingType:
-                          lookupBookingType === 'group'
-                            ? 'Group'
-                            : lookupBookingType === 'couple'
-                              ? 'Couple'
-                              : 'Single',
-                        seats: lookupSeats.map((item) => ({
-                          seatCode: item.seat_code,
-                          studentName: item.student_name,
-                          studentId: item.student_id ?? normalizedLookupId,
-                          isBusLeader: item.is_bus_leader === true,
-                        })),
-                        bookedAt: lookupResult.created_at,
-                      })
-                    }
-                    className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-lg border border-teal-500/40 bg-teal-500/10 px-3 py-2 text-xs font-semibold text-teal-300 transition hover:bg-teal-500/20"
-                  >
-                    <Download className="h-4 w-4" />
-                    Download Receipt
-                  </button>
                 </div>
               ) : (
                 <div
@@ -881,6 +856,40 @@ export default function App() {
                 </div>
               )}
             </div>
+
+            {lookupResult && (
+              <div className="shrink-0 border-t border-slate-800/80 px-6 pb-4 pt-3">
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadReceipt({
+                      busName: lookupBus?.name ?? 'Unknown bus',
+                      registrationNumber: lookupBus?.registration_number,
+                      busAccentHex: lookupBus?.accent_color,
+                      bookingType:
+                        lookupBookingType === 'group'
+                          ? 'Group'
+                          : lookupBookingType === 'couple'
+                            ? 'Couple'
+                            : 'Single',
+                      seats: lookupSeats.map((item) => ({
+                        seatCode: item.seat_code,
+                        studentName: item.student_name,
+                        studentId: item.student_id ?? normalizedLookupId,
+                        isBusLeader: item.is_bus_leader === true,
+                      })),
+                      bookedAt: lookupResult.created_at,
+                    })
+                  }
+                  className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-teal-500/40 bg-teal-500/10 px-3 py-2.5 text-xs font-semibold text-teal-300 transition hover:bg-teal-500/20"
+                >
+                  <Download className="h-4 w-4" />
+                  {lookupBookingType === 'group'
+                    ? 'Download Group Receipt'
+                    : 'Download Receipt'}
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}

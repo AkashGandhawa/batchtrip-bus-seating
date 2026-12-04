@@ -17,6 +17,17 @@ ALTER TABLE public.buses ADD COLUMN IF NOT EXISTS accent_color TEXT DEFAULT 'sky
 ALTER TABLE public.buses ALTER COLUMN accent_color DROP NOT NULL;
 ALTER TABLE public.buses ALTER COLUMN accent_color SET DEFAULT 'sky';
 
+CREATE TABLE IF NOT EXISTS public.booking_settings (
+  id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+  group_min_seats INT NOT NULL DEFAULT 3 CHECK (group_min_seats >= 3),
+  group_max_seats INT DEFAULT NULL CHECK (group_max_seats IS NULL OR group_max_seats >= group_min_seats),
+  updated_at TIMESTAMPTZ DEFAULT now()
+);
+
+INSERT INTO public.booking_settings (id, group_min_seats, group_max_seats)
+VALUES (1, 3, NULL)
+ON CONFLICT (id) DO NOTHING;
+
 CREATE TABLE IF NOT EXISTS public.reservations (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   bus_id UUID REFERENCES public.buses(id) ON DELETE CASCADE,
@@ -24,17 +35,40 @@ CREATE TABLE IF NOT EXISTS public.reservations (
   student_id TEXT NOT NULL UNIQUE,
   student_name TEXT NOT NULL,
   booking_group_id UUID NOT NULL,
+  booking_type TEXT NOT NULL DEFAULT 'single' CHECK (booking_type IN ('single', 'couple', 'group')),
+  is_bus_leader BOOLEAN NOT NULL DEFAULT false,
   created_at TIMESTAMPTZ DEFAULT now(),
   UNIQUE (bus_id, seat_code)
 );
 
+ALTER TABLE public.reservations
+  ADD COLUMN IF NOT EXISTS booking_type TEXT NOT NULL DEFAULT 'single';
+ALTER TABLE public.reservations
+  ADD COLUMN IF NOT EXISTS is_bus_leader BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE public.reservations
+  DROP CONSTRAINT IF EXISTS reservations_booking_type_check;
+ALTER TABLE public.reservations
+  ADD CONSTRAINT reservations_booking_type_check CHECK (booking_type IN ('single', 'couple', 'group'));
+
 ALTER TABLE public.buses ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.reservations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.booking_settings ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS "buses_select_public" ON public.buses;
 CREATE POLICY "buses_select_public" ON public.buses
   FOR SELECT TO public
   USING (true);
+
+DROP POLICY IF EXISTS "booking_settings_select_public" ON public.booking_settings;
+CREATE POLICY "booking_settings_select_public" ON public.booking_settings
+  FOR SELECT TO public
+  USING (true);
+
+DROP POLICY IF EXISTS "booking_settings_update_authenticated" ON public.booking_settings;
+CREATE POLICY "booking_settings_update_authenticated" ON public.booking_settings
+  FOR UPDATE TO authenticated
+  USING (true)
+  WITH CHECK (true);
 
 DROP POLICY IF EXISTS "buses_insert_public" ON public.buses;
 DROP POLICY IF EXISTS "buses_insert_authenticated" ON public.buses;
@@ -74,6 +108,8 @@ REVOKE UPDATE, DELETE ON public.reservations FROM anon;
 
 GRANT SELECT ON public.buses TO anon, authenticated;
 GRANT INSERT, DELETE ON public.buses TO authenticated;
+GRANT SELECT ON public.booking_settings TO anon, authenticated;
+GRANT UPDATE ON public.booking_settings TO authenticated;
 
 REVOKE SELECT ON public.reservations FROM PUBLIC, anon;
 GRANT SELECT ON public.reservations TO authenticated;
@@ -88,6 +124,8 @@ SELECT
   r.seat_code,
   r.student_name,
   r.booking_group_id,
+  r.booking_type,
+  r.is_bus_leader,
   r.created_at
 FROM public.reservations AS r;
 
@@ -112,14 +150,27 @@ DECLARE
   v_max_row INT;
   v_min_cell INT;
   v_max_cell INT;
+  v_group_min INT := 3;
+  v_group_max INT;
+  v_available INT;
+  v_booking_type TEXT;
+  v_count INT;
 BEGIN
   IF jsonb_typeof(p_seats) IS DISTINCT FROM 'array' THEN
     RAISE EXCEPTION 'A booking must submit a JSON array of seats.';
   END IF;
 
-  IF jsonb_array_length(p_seats) NOT BETWEEN 1 AND 2 THEN
-    RAISE EXCEPTION 'A booking must contain one or two seats.';
+  v_count := jsonb_array_length(p_seats);
+  IF v_count < 1 THEN
+    RAISE EXCEPTION 'A booking must contain at least one seat.';
   END IF;
+
+  SELECT COALESCE(group_min_seats, 3), group_max_seats
+  INTO v_group_min, v_group_max
+  FROM public.booking_settings
+  WHERE id = 1;
+
+  v_group_min := GREATEST(3, COALESCE(v_group_min, 3));
 
   SELECT b.id INTO v_bus_id
   FROM public.buses AS b
@@ -128,6 +179,49 @@ BEGIN
 
   IF NOT FOUND THEN
     RAISE EXCEPTION 'This bus is not available for booking.';
+  END IF;
+
+  SELECT count(*) INTO v_available
+  FROM public.buses AS b
+  CROSS JOIN LATERAL jsonb_array_elements(b.layout_matrix) WITH ORDINALITY AS layout_rows(row_json, row_ord)
+  CROSS JOIN LATERAL jsonb_array_elements(layout_rows.row_json) WITH ORDINALITY AS layout_cells(cell_json, cell_ord)
+  WHERE b.id = p_bus_id
+    AND layout_cells.cell_json ->> 'type' = 'seat'
+    AND COALESCE((layout_cells.cell_json ->> 'disabled')::boolean, false) = false
+    AND NOT EXISTS (
+      SELECT 1 FROM public.reservations r
+      WHERE r.bus_id = p_bus_id AND r.seat_code = layout_cells.cell_json ->> 'seatCode'
+    );
+
+  IF v_count = 1 THEN
+    v_booking_type := 'single';
+  ELSIF v_count = 2 THEN
+    v_booking_type := 'couple';
+  ELSE
+    v_booking_type := 'group';
+    IF v_count < v_group_min THEN
+      RAISE EXCEPTION 'Group bookings must include at least % seats.', v_group_min;
+    END IF;
+    IF v_group_max IS NOT NULL AND v_count > v_group_max THEN
+      RAISE EXCEPTION 'Group bookings can include at most % seats.', v_group_max;
+    END IF;
+    IF v_count > v_available THEN
+      RAISE EXCEPTION 'Group booking exceeds available seats on this bus.';
+    END IF;
+  END IF;
+
+  IF v_count <> (
+    SELECT count(DISTINCT btrim(value ->> 'seat_code'))
+    FROM jsonb_array_elements(p_seats) AS s(value)
+  ) THEN
+    RAISE EXCEPTION 'Please select different seats for this booking.';
+  END IF;
+
+  IF v_count <> (
+    SELECT count(DISTINCT upper(btrim(value ->> 'student_id')))
+    FROM jsonb_array_elements(p_seats) AS s(value)
+  ) THEN
+    RAISE EXCEPTION 'Each student in this booking needs a different index number.';
   END IF;
 
   FOR v_seat IN SELECT value FROM jsonb_array_elements(p_seats) AS s(value)
@@ -155,9 +249,22 @@ BEGIN
     ) THEN
       RAISE EXCEPTION 'Seat % is not available on this bus.', v_seat_code;
     END IF;
+
+    IF EXISTS (
+      SELECT 1
+      FROM public.buses AS b
+      CROSS JOIN LATERAL jsonb_array_elements(b.layout_matrix) WITH ORDINALITY AS layout_rows(row_json, row_ord)
+      CROSS JOIN LATERAL jsonb_array_elements(layout_rows.row_json) WITH ORDINALITY AS layout_cells(cell_json, cell_ord)
+      WHERE b.id = p_bus_id
+        AND layout_cells.cell_json ->> 'type' = 'seat'
+        AND layout_cells.cell_json ->> 'seatCode' = v_seat_code
+        AND COALESCE((layout_cells.cell_json ->> 'disabled')::boolean, false) = true
+    ) THEN
+      RAISE EXCEPTION 'One or more selected seats are disabled for backup or luggage use.';
+    END IF;
   END LOOP;
 
-  IF jsonb_array_length(p_seats) = 2 THEN
+  IF v_count = 2 THEN
     WITH seat_positions AS (
       SELECT
         layout_rows.row_ord AS row_number,
@@ -188,8 +295,8 @@ BEGIN
     v_student_name := btrim(v_seat ->> 'student_name');
 
     BEGIN
-      INSERT INTO public.reservations (bus_id, seat_code, student_id, student_name, booking_group_id)
-      VALUES (p_bus_id, v_seat_code, v_student_id, v_student_name, v_group_id);
+      INSERT INTO public.reservations (bus_id, seat_code, student_id, student_name, booking_group_id, booking_type)
+      VALUES (p_bus_id, v_seat_code, v_student_id, v_student_name, v_group_id, v_booking_type);
     EXCEPTION
       WHEN unique_violation THEN
         IF EXISTS (
@@ -214,6 +321,8 @@ $$;
 REVOKE ALL ON FUNCTION public.book_seats(UUID, JSONB) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.book_seats(UUID, JSONB) TO anon, authenticated;
 
+DROP FUNCTION IF EXISTS public.lookup_booking_by_index(TEXT);
+
 CREATE OR REPLACE FUNCTION public.lookup_booking_by_index(p_student_id TEXT)
 RETURNS TABLE (
   id UUID,
@@ -222,6 +331,8 @@ RETURNS TABLE (
   student_id TEXT,
   student_name TEXT,
   booking_group_id UUID,
+  booking_type TEXT,
+  is_bus_leader BOOLEAN,
   created_at TIMESTAMPTZ
 )
 LANGUAGE sql
@@ -241,6 +352,8 @@ AS $$
     r.student_id,
     r.student_name,
     r.booking_group_id,
+    r.booking_type,
+    r.is_bus_leader,
     r.created_at
   FROM public.reservations AS r
   INNER JOIN matched AS m ON m.booking_group_id = r.booking_group_id
@@ -249,6 +362,67 @@ $$;
 
 REVOKE ALL ON FUNCTION public.lookup_booking_by_index(TEXT) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.lookup_booking_by_index(TEXT) TO anon, authenticated;
+
+CREATE OR REPLACE FUNCTION public.prevent_hiding_reserved_bus()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_count INT;
+BEGIN
+  IF OLD.is_active = true AND NEW.is_active = false THEN
+    SELECT count(*) INTO v_count
+    FROM public.reservations
+    WHERE bus_id = NEW.id;
+
+    IF v_count > 0 THEN
+      RAISE EXCEPTION 'Cannot hide bus: % active reservation(s) exist.', v_count;
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_prevent_hiding_reserved_bus ON public.buses;
+CREATE TRIGGER trg_prevent_hiding_reserved_bus
+BEFORE UPDATE OF is_active ON public.buses
+FOR EACH ROW
+EXECUTE FUNCTION public.prevent_hiding_reserved_bus();
+
+CREATE OR REPLACE FUNCTION public.notify_bus_change()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  PERFORM pg_notify('bus_change', COALESCE(NEW.id, OLD.id)::text);
+  RETURN COALESCE(NEW, OLD);
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_notify_bus_change ON public.buses;
+CREATE TRIGGER trg_notify_bus_change
+AFTER INSERT OR UPDATE OR DELETE ON public.buses
+FOR EACH ROW
+EXECUTE FUNCTION public.notify_bus_change();
+
+CREATE OR REPLACE FUNCTION public.reset_bus_leader_on_bus_change()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  IF NEW.bus_id IS DISTINCT FROM OLD.bus_id THEN
+    NEW.is_bus_leader := false;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_reset_bus_leader_on_bus_change ON public.reservations;
+CREATE TRIGGER trg_reset_bus_leader_on_bus_change
+BEFORE UPDATE OF bus_id ON public.reservations
+FOR EACH ROW
+EXECUTE FUNCTION public.reset_bus_leader_on_bus_change();
 
 ALTER PUBLICATION supabase_realtime DROP TABLE IF EXISTS public.reservations;
 

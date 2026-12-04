@@ -3,10 +3,12 @@ import type { Session } from '@supabase/supabase-js'
 import {
   BusFront,
   CheckCircle2,
+  Crown,
   Download,
   Loader2,
   Search,
   Shield,
+  Ticket,
   X,
 } from 'lucide-react'
 import AdminPanel from './components/AdminPanel'
@@ -15,15 +17,17 @@ import BusSeatMap from './components/BusSeatMap'
 import PolicyModal from './components/PolicyModal'
 import type { PolicyKind } from './components/PolicyModal'
 import { useBusData } from './hooks/useBusData'
-import { getBusColorOptionForBus } from './lib/busColors'
+
+import { getBusColorThemeForBus } from './lib/busColors'
+import { getBookableSeatCount, isSeatCodeDisabled } from './lib/seatLayout'
 import {
   downloadReceipt,
   EXPRESSWAY_SAFETY_NOTICE,
 } from './lib/receiptGenerator'
 import { supabase } from './lib/supabase'
-import type { Bus, PublicReservation } from './types/bus'
+import type { BookingType, Bus, PublicReservation } from './types/bus'
 
-type BookingMode = 'single' | 'couple'
+type BookingMode = BookingType
 type Route = '/' | '/admin'
 type LookupSeat = PublicReservation & { student_id?: string }
 
@@ -31,7 +35,7 @@ const routeForPath = (pathname: string): Route =>
   pathname.replace(/\/+$/, '') === '/admin' ? '/admin' : '/'
 
 export default function App() {
-  const { buses, reservations, loading, error, refetch } = useBusData()
+  const [bookingDraftDirty, setBookingDraftDirty] = useState(false)
   const [activeBusId, setActiveBusId] = useState<string | null>(null)
   const [bookingMode, setBookingMode] = useState<BookingMode>('single')
   const [selectedSeats, setSelectedSeats] = useState<string[]>([])
@@ -43,11 +47,19 @@ export default function App() {
   const [lookupGroup, setLookupGroup] = useState<PublicReservation[]>([])
   const [lookupLoading, setLookupLoading] = useState(false)
   const [lookupError, setLookupError] = useState<string | null>(null)
+  const [receiptOpen, setReceiptOpen] = useState(false)
+  const [receiptId, setReceiptId] = useState('')
+  const [receiptLoading, setReceiptLoading] = useState(false)
+  const [receiptError, setReceiptError] = useState<string | null>(null)
   const [policy, setPolicy] = useState<PolicyKind | null>(null)
   const [route, setRoute] = useState<Route>(() =>
     routeForPath(window.location.pathname),
   )
   const [session, setSession] = useState<Session | null>(null)
+  const hasUnsavedDraft = selectedSeats.length > 0 || bookingDraftDirty
+  const { buses, reservations, bookingSettings, loading, error, refetch } = useBusData({
+    pauseRefresh: hasUnsavedDraft,
+  })
 
   useEffect(() => {
     let active = true
@@ -74,7 +86,23 @@ export default function App() {
     return () => window.removeEventListener('popstate', handlePopState)
   }, [])
 
+  useEffect(() => {
+    if (!hasUnsavedDraft) return
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault()
+      event.returnValue = ''
+    }
+    window.addEventListener('beforeunload', handleBeforeUnload)
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload)
+  }, [hasUnsavedDraft])
+
+  const confirmDiscardDraft = () =>
+    !hasUnsavedDraft ||
+    window.confirm('You have unsaved booking details. Leave this page and discard them?')
+
   const navigate = (nextRoute: Route) => {
+    if (nextRoute === route) return
+    if (!confirmDiscardDraft()) return
     if (window.location.pathname !== nextRoute) {
       window.history.pushState({}, '', nextRoute)
     }
@@ -84,16 +112,20 @@ export default function App() {
   const activeBus: Bus | null =
     buses.find((bus) => bus.id === activeBusId) ?? buses[0] ?? null
 
+  useEffect(() => {
+    if (buses.length === 0) {
+      if (activeBusId !== null) setActiveBusId(null)
+      return
+    }
+    if (!activeBusId || !buses.some((bus) => bus.id === activeBusId)) {
+      setActiveBusId(buses[0].id)
+    }
+  }, [buses, activeBusId])
+
   const seatTotals = useMemo(() => {
     const totals = new Map<string, number>()
     for (const bus of buses) {
-      let count = 0
-      for (const row of bus.layout_matrix) {
-        for (const cell of row) {
-          if (cell.type === 'seat' && cell.seatCode) count += 1
-        }
-      }
-      totals.set(bus.id, count)
+      totals.set(bus.id, getBookableSeatCount(bus))
     }
     return totals
   }, [buses])
@@ -101,12 +133,15 @@ export default function App() {
   const bookedByBus = useMemo(() => {
     const map = new Map<string, Set<string>>()
     for (const reservation of reservations) {
+      if (isSeatCodeDisabled(buses.find((bus) => bus.id === reservation.bus_id)?.layout_matrix ?? [], reservation.seat_code)) {
+        continue
+      }
       const seats = map.get(reservation.bus_id) ?? new Set<string>()
       seats.add(reservation.seat_code)
       map.set(reservation.bus_id, seats)
     }
     return map
-  }, [reservations])
+  }, [reservations, buses])
 
   const bookedSeatsByCode = useMemo(() => {
     const seats: Record<string, PublicReservation> = {}
@@ -118,21 +153,62 @@ export default function App() {
     return seats
   }, [reservations, activeBus])
 
+  const activeBusLeaders = useMemo(
+    () =>
+      reservations
+        .filter(
+          (reservation) =>
+            activeBus &&
+            reservation.bus_id === activeBus.id &&
+            reservation.is_bus_leader === true,
+        )
+        .sort((a, b) =>
+          a.seat_code.localeCompare(b.seat_code, undefined, { numeric: true }),
+        ),
+    [reservations, activeBus],
+  )
+
   const stolenSeats = useMemo(
     () => selectedSeats.filter((seat) => Boolean(bookedSeatsByCode[seat])),
     [selectedSeats, bookedSeatsByCode],
   )
 
+  const disabledSelectedSeats = useMemo(
+    () =>
+      selectedSeats.filter((seat) =>
+        activeBus ? isSeatCodeDisabled(activeBus.layout_matrix, seat) : false,
+      ),
+    [selectedSeats, activeBus],
+  )
+
   useEffect(() => {
     if (stolenSeats.length === 0) return
-
-    const applyConflict = async () => {
-      setSeatConflictSeats(stolenSeats)
-      setSelectedSeats([])
-    }
-
-    void applyConflict()
+    setSeatConflictSeats((prev) => Array.from(new Set([...prev, ...stolenSeats])))
+    // Remove ONLY the seats that were taken. BookingPanel keeps the matching
+    // passenger slot (name + index) and just clears its seatCode.
+    setSelectedSeats((prev) => {
+      const next = prev.filter((seat) => !stolenSeats.includes(seat))
+      return next.length === prev.length ? prev : next
+    })
   }, [stolenSeats])
+
+  useEffect(() => {
+    // Forget a recorded conflict once the seat is free again, so it can be
+    // picked normally instead of being blocked forever.
+    setSeatConflictSeats((prev) => {
+      const next = prev.filter((seat) => Boolean(bookedSeatsByCode[seat]))
+      return next.length === prev.length ? prev : next
+    })
+  }, [bookedSeatsByCode])
+
+  useEffect(() => {
+    if (disabledSelectedSeats.length === 0) return
+    setSelectedSeats((current) =>
+      current.filter((seat) =>
+        activeBus ? !isSeatCodeDisabled(activeBus.layout_matrix, seat) : true,
+      ),
+    )
+  }, [disabledSelectedSeats, activeBus])
 
   const normalizedLookupId = lookupId.trim().toUpperCase()
 
@@ -175,7 +251,7 @@ export default function App() {
 
       const { data: groupRows, error: groupError } = await supabase
         .from('public_reservations')
-        .select('id, bus_id, seat_code, student_name, booking_group_id, created_at')
+        .select('id, bus_id, seat_code, student_name, booking_group_id, booking_type, is_bus_leader, created_at')
         .eq('booking_group_id', match.booking_group_id)
 
       if (cancelled) return
@@ -200,7 +276,8 @@ export default function App() {
           student_id: lookupRows.find((row) => row.id === seat.id)?.student_id,
         }))
       : lookupRows
-  const lookupIsCouple = lookupSeats.length > 1
+  const lookupBookingType =
+    lookupSeats[0]?.booking_type ?? (lookupSeats.length > 1 ? 'couple' : 'single')
 
   const clearSelection = () => {
     setSeatConflictSeats([])
@@ -208,8 +285,8 @@ export default function App() {
   }
 
   const handleSelectSeats = (nextSeats: string[]) => {
-    setSeatConflictSeats([])
-    setSelectedSeats(nextSeats)
+    // A booked seat can never remain or enter the selection.
+    setSelectedSeats(nextSeats.filter((seat) => !bookedSeatsByCode[seat]))
   }
 
   const handleBookingSuccess = () => {
@@ -218,9 +295,60 @@ export default function App() {
     void refetch()
   }
 
+  const handleDownloadMyReceipt = async () => {
+    const id = receiptId.trim().toUpperCase()
+    if (!id) return
+    setReceiptLoading(true)
+    setReceiptError(null)
+    try {
+      const { data, error } = await supabase.rpc('lookup_booking_by_index', {
+        p_student_id: id,
+      })
+      if (error) throw error
+      const rows = (data ?? []) as LookupSeat[]
+      const match = rows.find((row) => row.student_id === id) ?? rows[0]
+      if (!match) {
+        setReceiptError(`No active booking found for ${id}.`)
+        return
+      }
+      const { data: groupRows, error: groupError } = await supabase
+        .from('public_reservations')
+        .select('id, bus_id, seat_code, student_name, booking_group_id, booking_type, is_bus_leader, created_at')
+        .eq('booking_group_id', match.booking_group_id)
+      if (groupError) throw groupError
+      const seats = ((groupRows ?? []) as PublicReservation[]).map((seat) => ({
+        ...seat,
+        student_id: rows.find((row) => row.id === seat.id)?.student_id,
+      }))
+      const mySeat = seats.find((seat) => seat.student_id === id) ?? match
+      const bus = buses.find((b) => b.id === mySeat.bus_id)
+      const bookingType = mySeat.booking_type ?? (seats.length > 1 ? 'couple' : 'single')
+      downloadReceipt({
+        busName: bus?.name ?? 'Unknown bus',
+        registrationNumber: bus?.registration_number,
+        busAccentHex: bus?.accent_color,
+        bookingType: bookingType === 'group' ? 'Group' : bookingType === 'couple' ? 'Couple' : 'Single',
+        bookingGroupId: mySeat.booking_group_id,
+        seats: [
+          {
+            seatCode: mySeat.seat_code,
+            studentName: mySeat.student_name,
+            studentId: id,
+            isBusLeader: mySeat.is_bus_leader === true,
+          },
+        ],
+        bookedAt: mySeat.created_at,
+      })
+    } catch (e) {
+      setReceiptError(e instanceof Error ? e.message : 'Failed to download receipt.')
+    } finally {
+      setReceiptLoading(false)
+    }
+  }
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
-      <header className="sticky top-0 z-30 border-b border-slate-800 bg-slate-950/85 backdrop-blur">
+      <header className="sticky top-0 z-40 border-b border-slate-800/80 bg-slate-950/95 backdrop-blur-md">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-4 py-4 sm:px-6 lg:px-8">
           <div className="flex items-center gap-3">
             <div className="rounded-xl border border-teal-500/30 bg-teal-500/10 p-2">
@@ -246,6 +374,15 @@ export default function App() {
               <span className="hidden sm:inline">My Booking / Check Seat</span>
               <span className="sm:hidden">Check Seat</span>
             </button>
+            <button
+              type="button"
+              onClick={() => setReceiptOpen(true)}
+              className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-300 transition hover:border-teal-500/40 hover:text-teal-300"
+            >
+              <Ticket className="h-4 w-4" />
+              <span className="hidden sm:inline">Download My Receipt</span>
+              <span className="sm:hidden">My Receipt</span>
+            </button>
             {session && (
               <button
                 type="button"
@@ -266,7 +403,7 @@ export default function App() {
             <Loader2 className="h-5 w-5 animate-spin text-teal-400" />
             Loading buses and seats…
           </div>
-        ) : error ? (
+        ) : error && buses.length === 0 ? (
           <div
             role="alert"
             className="mx-auto max-w-lg rounded-xl border border-rose-900/60 bg-rose-950/40 p-5 text-sm text-rose-200"
@@ -286,14 +423,30 @@ export default function App() {
           </div>
         ) : (
           <>
+            {error && (
+              <div
+                role="alert"
+                className="mb-4 rounded-xl border border-amber-800/50 bg-amber-950/30 px-4 py-3 text-xs text-amber-200"
+              >
+                Live seat updates are temporarily unavailable: {error}
+              </div>
+            )}
             <section className="mb-6">
               <div className="mb-3 flex flex-wrap items-center justify-start gap-3">
                 <h2 className="text-xs font-semibold uppercase tracking-[0.18em] text-slate-400">
                   Select a bus
                 </h2>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <span className="text-xs text-slate-500">
                     {buses.length} active {buses.length === 1 ? 'bus' : 'buses'}
+                  </span>
+                  <span
+                    title="Total active seat bookings across all buses"
+                    className="inline-flex items-center gap-1.5 rounded-full border border-slate-700 bg-slate-900 px-2.5 py-0.5 text-xs font-medium text-slate-300"
+                  >
+                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-slate-400" />
+                    {reservations.length} total{' '}
+                    {reservations.length === 1 ? 'booking' : 'bookings'}
                   </span>
                   <span
                     title="Seat availability updates automatically in real time"
@@ -313,36 +466,47 @@ export default function App() {
                   const bookedCount = bookedByBus.get(bus.id)?.size ?? 0
                   const available = Math.max(total - bookedCount, 0)
                   const isActive = bus.id === activeBus.id
-                  const accent = getBusColorOptionForBus(bus, index)
-                  const accentHex = accent.value
+                  const accent = getBusColorThemeForBus(bus, index)
 
                   return (
                     <button
                       key={bus.id}
                       type="button"
                       onClick={() => {
+                        if (bus.id === activeBus.id) return
+                        if (
+                          hasUnsavedDraft &&
+                          !window.confirm(
+                            'You have unsaved booking details. Switch buses and discard them?',
+                          )
+                        ) {
+                          return
+                        }
                         setActiveBusId(bus.id)
                         clearSelection()
+                        setBookingDraftDirty(false)
                       }}
+                      style={isActive ? accent.selectedCardStyle : undefined}
                       className={`relative min-w-36 shrink-0 overflow-hidden rounded-xl border px-4 py-3 text-left transition ${
                         isActive
-                          ? `${accent.selectedCard} shadow-lg`
+                          ? `${accent.selectedCardClass} shadow-lg`
                           : 'border-slate-800 bg-slate-900 hover:border-slate-700 hover:bg-slate-900/70'
                       }`}
                     >
                       <span
                         aria-hidden="true"
-                        style={{ backgroundColor: accentHex }}
+                        style={accent.topBarStyle}
                         className={`absolute inset-x-0 top-0 h-1 w-full rounded-t ${accent.barClass}`}
                       />
                       <span
+                        style={isActive ? accent.selectedTitleStyle : undefined}
                         className={`flex items-center gap-2 text-sm font-semibold ${
-                          isActive ? accent.selectedText : 'text-slate-200'
+                          isActive ? accent.selectedTextClass : 'text-slate-200'
                         }`}
                       >
                         <span
                           aria-hidden="true"
-                          style={{ backgroundColor: accentHex }}
+                          style={accent.dotStyle}
                           className={`h-2 w-2 shrink-0 rounded-full ${accent.dotClass}`}
                         />
                         <span className="truncate">{bus.name}</span>
@@ -364,23 +528,39 @@ export default function App() {
                 Booking mode
               </span>
               <div className="inline-flex flex-wrap rounded-xl border border-slate-800 bg-slate-900 p-1">
-                {(['single', 'couple'] as const).map((mode) => (
-                  <button
-                    key={mode}
-                    type="button"
-                    onClick={() => {
-                      setBookingMode(mode)
-                      clearSelection()
-                    }}
-                    className={`rounded-lg px-3 py-2 text-xs font-medium transition ${
-                      bookingMode === mode
-                        ? 'bg-teal-500 text-slate-950'
-                        : 'text-slate-400 hover:text-teal-300'
-                    }`}
-                  >
-                    {mode === 'single' ? 'Single (1 Seat)' : 'Couple (2 Adjacent Seats)'}
-                  </button>
-                ))}
+                {(['single', 'couple', 'group'] as const).map((mode) => {
+                  const availableBusSeats = activeBus
+                    ? Math.max((seatTotals.get(activeBus.id) ?? 0) - (bookedByBus.get(activeBus.id)?.size ?? 0), 0)
+                    : 0
+                  const groupMax = bookingSettings.group_max_seats
+                    ? Math.min(bookingSettings.group_max_seats, availableBusSeats)
+                    : availableBusSeats
+                  const groupLabel =
+                    bookingSettings.group_max_seats === null
+                      ? `Group (3+ Seats)`
+                      : `Group (3–${Math.max(3, groupMax)} Seats)`
+                  return (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => {
+                        setBookingMode(mode)
+                        clearSelection()
+                      }}
+                      className={`rounded-lg px-3 py-2 text-xs font-medium transition ${
+                        bookingMode === mode
+                          ? 'bg-teal-500 text-slate-950'
+                          : 'text-slate-400 hover:text-teal-300'
+                      }`}
+                    >
+                      {mode === 'single'
+                        ? 'Single (1 Seat)'
+                        : mode === 'couple'
+                          ? 'Couple (2 Adjacent Seats)'
+                          : groupLabel}
+                    </button>
+                  )
+                })}
               </div>
             </section>
 
@@ -390,18 +570,69 @@ export default function App() {
                   <h2 className="text-sm font-semibold text-slate-200">
                     {activeBus.name} · Seat map
                   </h2>
-                  <span className="text-xs text-slate-500">
-                    {selectedSeats.length > 0
-                      ? `Selected: ${selectedSeats.join(', ')}`
-                      : 'Tap a seat to begin'}
-                  </span>
+                  <div className="flex flex-col items-end gap-1">
+                    <span className="text-xs text-slate-500">
+                      {selectedSeats.length > 0
+                        ? `Selected: ${selectedSeats.join(', ')}`
+                        : 'Tap a seat to begin'}
+                    </span>
+                    {hasUnsavedDraft && (
+                      <span className="text-[11px] text-amber-300/90">
+                        Live refresh paused while filling details
+                      </span>
+                    )}
+                  </div>
                 </div>
+                {activeBusLeaders.length > 0 && (
+                  <div className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                    <span className="inline-flex items-center gap-1.5 font-semibold uppercase tracking-wide text-amber-300">
+                      <Crown className="h-3.5 w-3.5" aria-hidden="true" />
+                      {activeBusLeaders.length === 1 ? 'Bus Leader' : 'Bus Leaders'}
+                    </span>
+                    {activeBusLeaders.map((leader, index) => (
+                      <span key={leader.id} className="inline-flex items-center gap-2">
+                        {index > 0 && (
+                          <span aria-hidden="true" className="text-amber-400/40">
+                            •
+                          </span>
+                        )}
+                        <span className="font-medium text-amber-100">
+                          {leader.student_name}
+                        </span>
+                        <span className="rounded bg-amber-400/15 px-1.5 py-0.5 font-semibold text-amber-200">
+                          Seat {leader.seat_code}
+                        </span>
+                      </span>
+                    ))}
+                  </div>
+                )}
                 <BusSeatMap
                   bus={activeBus}
                   bookedSeatsByCode={bookedSeatsByCode}
                   bookingMode={bookingMode}
                   selectedSeats={selectedSeats}
                   onSelectSeats={handleSelectSeats}
+                  groupMaxSeats={
+                    bookingMode === 'group'
+                      ? Math.max(
+                          3,
+                          bookingSettings.group_max_seats
+                            ? Math.min(
+                                bookingSettings.group_max_seats,
+                                Math.max(
+                                  (seatTotals.get(activeBus.id) ?? 0) -
+                                    (bookedByBus.get(activeBus.id)?.size ?? 0),
+                                  0,
+                                ),
+                              )
+                            : Math.max(
+                                (seatTotals.get(activeBus.id) ?? 0) -
+                                  (bookedByBus.get(activeBus.id)?.size ?? 0),
+                                0,
+                              ),
+                        )
+                      : undefined
+                  }
                 />
               </section>
 
@@ -410,9 +641,21 @@ export default function App() {
                 bookingMode={bookingMode}
                 selectedSeats={selectedSeats}
                 stolenSeats={seatConflictSeats}
-                onClearSelection={clearSelection}
-                onBookingSuccess={handleBookingSuccess}
+                onClearSelection={() => {
+                  clearSelection()
+                  setBookingDraftDirty(false)
+                }}
+                onBookingSuccess={() => {
+                  handleBookingSuccess()
+                  setBookingDraftDirty(false)
+                }}
                 onRefetch={refetch}
+                onDraftDirtyChange={setBookingDraftDirty}
+                bookingSettings={bookingSettings}
+                availableSeats={Math.max(
+                  (seatTotals.get(activeBus.id) ?? 0) - (bookedByBus.get(activeBus.id)?.size ?? 0),
+                  0,
+                )}
               />
             </div>
           </>
@@ -446,6 +689,38 @@ export default function App() {
           </div>
         </div>
       </footer>
+
+      {receiptOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-start justify-center bg-slate-950/80 px-4 pt-24 backdrop-blur-sm"
+          onClick={() => setReceiptOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Download my receipt"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl shadow-black/60"
+          >
+            <div className="mb-4 flex items-start justify-between gap-4">
+              <div>
+                <h2 className="text-base font-semibold text-slate-100">Download My Receipt</h2>
+                <p className="mt-1 text-xs text-slate-500">Enter your index number to download your own individual receipt. No other students' index numbers are shown.</p>
+              </div>
+              <button type="button" aria-label="Close" onClick={() => setReceiptOpen(false)} className="rounded-lg p-1 text-slate-500 hover:bg-slate-800 hover:text-slate-200"><X className="h-4 w-4" /></button>
+            </div>
+            <label className="block">
+              <span className="mb-1 block text-xs text-slate-400">Index Number</span>
+              <input type="text" value={receiptId} onChange={(e) => { setReceiptId(e.target.value.trim().toUpperCase()); setReceiptError(null) }} placeholder="e.g. 240000X" className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm font-medium uppercase tracking-wide text-slate-100 placeholder:text-slate-600 focus:border-teal-500 focus:outline-none" />
+            </label>
+            {receiptError && <div role="alert" className="mt-3 rounded-lg border border-rose-900/60 bg-rose-950/40 px-3 py-2 text-xs text-rose-200">{receiptError}</div>}
+            <button type="button" disabled={receiptLoading || !receiptId.trim()} onClick={() => void handleDownloadMyReceipt()} className="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-teal-500 px-4 py-2.5 text-sm font-semibold text-slate-950 hover:bg-teal-400 disabled:opacity-60">
+              {receiptLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+              {receiptLoading ? 'Preparing…' : 'Download My Receipt'}
+            </button>
+          </div>
+        </div>
+      )}
 
       {lookupOpen && (
         <div
@@ -537,7 +812,8 @@ export default function App() {
                         className="rounded-lg border border-slate-800 bg-slate-950/50 px-3 py-2"
                       >
                         <p className="text-xs text-slate-400">
-                          {lookupIsCouple ? 'Couple · ' : ''}Seat:{' '}
+                          {lookupBookingType === 'single' ? '' : `${lookupBookingType[0].toUpperCase()}${lookupBookingType.slice(1)} · `}
+                          Seat:{' '}
                           <span className="font-semibold text-teal-300">
                             {item.seat_code}
                           </span>
@@ -552,6 +828,12 @@ export default function App() {
                             {item.student_id ?? 'Not available'}
                           </span>
                         </p>
+                        {item.is_bus_leader === true && (
+                          <span className="mt-1 inline-flex items-center gap-1 rounded-full border border-amber-400/50 bg-amber-400/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-200">
+                            <Crown className="h-3 w-3" aria-hidden="true" />
+                            Bus Leader
+                          </span>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -569,11 +851,17 @@ export default function App() {
                         busName: lookupBus?.name ?? 'Unknown bus',
                         registrationNumber: lookupBus?.registration_number,
                         busAccentHex: lookupBus?.accent_color,
-                        bookingType: lookupIsCouple ? 'Couple' : 'Single',
+                        bookingType:
+                          lookupBookingType === 'group'
+                            ? 'Group'
+                            : lookupBookingType === 'couple'
+                              ? 'Couple'
+                              : 'Single',
                         seats: lookupSeats.map((item) => ({
                           seatCode: item.seat_code,
                           studentName: item.student_name,
                           studentId: item.student_id ?? normalizedLookupId,
+                          isBusLeader: item.is_bus_leader === true,
                         })),
                         bookedAt: lookupResult.created_at,
                       })

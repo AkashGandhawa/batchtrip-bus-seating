@@ -1,11 +1,12 @@
-import { getBusColorOption } from './busColors'
+import { getBusColorTheme, normalizeHexColor } from './busColors'
 
-export type ReceiptBookingType = 'Single' | 'Couple'
+export type ReceiptBookingType = 'Single' | 'Couple' | 'Group'
 
 export type ReceiptPassenger = {
   seatCode: string
   studentName: string
   studentId: string
+  isBusLeader?: boolean
 }
 
 export type ReceiptData = {
@@ -16,6 +17,8 @@ export type ReceiptData = {
   seats: ReceiptPassenger[]
   bookedAt?: string
   siteUrl?: string
+  bookingGroupId?: string
+  groupLeaderName?: string
 }
 
 export const EXPRESSWAY_SAFETY_NOTICE =
@@ -30,7 +33,9 @@ const FONT_FAMILY = '"Inter", "Segoe UI", system-ui, -apple-system, sans-serif'
 const FALLBACK_ACCENT = '#14b8a6'
 
 const normalizeAccent = (value?: string | null) =>
-  getBusColorOption(value)?.value ?? FALLBACK_ACCENT
+  getBusColorTheme(value)?.receiptAccentHex ??
+  normalizeHexColor(value) ??
+  FALLBACK_ACCENT
 
 const withAlpha = (hex: string, alpha: number) => {
   const value = hex.slice(1)
@@ -160,7 +165,12 @@ const formatBookedAt = (value?: string) => {
   })
 }
 
+const groupRef = (id?: string) => (id ? id.replace(/-/g, '').slice(0, 8).toUpperCase() : '')
+
 export const receiptFilename = (data: ReceiptData) => {
+  if (data.bookingType === 'Group' && data.bookingGroupId) {
+    return `batch-trip-group-${groupRef(data.bookingGroupId)}.png`
+  }
   const code =
     data.seats
       .map((seat) => seat.seatCode)
@@ -170,7 +180,117 @@ export const receiptFilename = (data: ReceiptData) => {
   return `batch-trip-seat-${code}.png`
 }
 
+const createGroupReceiptCanvas = (data: ReceiptData): HTMLCanvasElement => {
+  const margin = 48
+  const contentWidth = WIDTH - margin * 2
+  const rowHeight = 34
+  const rows = data.seats
+  const noticeHeight = 104
+  const headerHeight = 250
+  const tableHeaderHeight = 34
+  const height = Math.max(620, headerHeight + tableHeaderHeight + rows.length * rowHeight + noticeHeight + 90)
+  const canvas = document.createElement('canvas')
+  canvas.width = WIDTH
+  canvas.height = height
+  const ctx = canvas.getContext('2d')
+  if (!ctx) throw new Error('Canvas 2D is not available for receipt generation.')
+
+  const accent = normalizeAccent(data.busAccentHex)
+  ctx.fillStyle = '#020617'
+  ctx.fillRect(0, 0, WIDTH, height)
+  roundedRect(ctx, 6, 6, WIDTH - 12, height - 12, 22)
+  ctx.fillStyle = '#0f172a'
+  ctx.fill()
+  ctx.save()
+  ctx.clip()
+  ctx.fillStyle = accent
+  ctx.fillRect(6, 6, WIDTH - 12, 10)
+  ctx.restore()
+  strokeRoundedRect(ctx, 7, 7, WIDTH - 14, height - 14, 21, '#1e293b', 2)
+
+  setFont(ctx, 21, 700)
+  const heading = 'HANTHANA BATCH TRIP — '
+  const headingWidth = ctx.measureText(heading).width
+  ctx.fillStyle = accent
+  ctx.fillText(heading, margin, 66)
+  ctx.fillStyle = '#e2e8f0'
+  ctx.fillText('GROUP SEAT RECEIPT', margin + headingWidth, 66)
+  drawText(ctx, 'Official group boarding pass · keep this receipt until arrival', margin, 88, 11, '#64748b')
+
+  const bookedAt = formatBookedAt(data.bookedAt)
+  if (bookedAt) {
+    ctx.textAlign = 'right'
+    drawText(ctx, `Booked ${bookedAt}`, WIDTH - margin, 66, 11, '#94a3b8', 500, 260)
+    ctx.textAlign = 'left'
+  }
+
+  fillRoundedRect(ctx, margin, 106, contentWidth, 116, 14, '#111c30')
+  strokeRoundedRect(ctx, margin, 106, contentWidth, 116, 14, '#243449')
+  fillRoundedRect(ctx, margin, 122, 4, 60, 2, accent)
+  drawText(ctx, 'BUS', margin + 20, 132, 10, '#94a3b8', 700)
+  drawText(ctx, data.busName || 'Unknown bus', margin + 20, 158, 20, '#f1f5f9', 600, 470)
+  const registration = data.registrationNumber?.trim()
+  drawText(
+    ctx,
+    registration ? `Reg ${registration}` : 'Registration to be confirmed on platform',
+    margin + 20,
+    180,
+    12,
+    registration ? '#fbbf24' : '#94a3b8',
+    500,
+    470,
+  )
+  const ref = groupRef(data.bookingGroupId)
+  drawText(ctx, `Group Ref: ${ref || 'N/A'}`, margin + 20, 202, 12, '#cbd5e1', 600)
+  drawText(ctx, `Group Leader: ${data.groupLeaderName || data.seats[0]?.studentName || 'N/A'}`, margin + 250, 202, 12, '#cbd5e1', 500, 390)
+
+  const pillWidth = 104
+  const pillX = margin + contentWidth - pillWidth - 18
+  fillRoundedRect(ctx, pillX, 130, pillWidth, 32, 16, withAlpha(accent, 0.16))
+  strokeRoundedRect(ctx, pillX, 130, pillWidth, 32, 16, withAlpha(accent, 0.5))
+  ctx.textAlign = 'center'
+  drawText(ctx, 'Group', pillX + pillWidth / 2, 151, 13, accent, 700)
+  ctx.textAlign = 'left'
+
+  const tableY = 242
+  drawText(ctx, 'GROUP MEMBERS', margin, 233, 11, '#94a3b8', 700)
+  ctx.textAlign = 'right'
+  drawText(ctx, `${rows.length} passengers`, margin + contentWidth, 233, 11, '#64748b', 500)
+  ctx.textAlign = 'left'
+  fillRoundedRect(ctx, margin, tableY, contentWidth, tableHeaderHeight, 10, '#172235')
+  drawText(ctx, 'SEAT', margin + 16, tableY + 22, 10, '#94a3b8', 700)
+  drawText(ctx, 'STUDENT NAME', margin + 110, tableY + 22, 10, '#94a3b8', 700)
+  drawText(ctx, 'INDEX NUMBER', margin + 470, tableY + 22, 10, '#94a3b8', 700)
+
+  rows.forEach((seat, index) => {
+    const y = tableY + tableHeaderHeight + index * rowHeight
+    fillRoundedRect(ctx, margin, y, contentWidth, rowHeight, 0, index % 2 === 0 ? '#111c30' : '#0f172a')
+    drawText(ctx, seat.seatCode, margin + 16, y + 22, 12, accent, 700, 70)
+    drawText(ctx, seat.studentName, margin + 110, y + 22, 12, '#e2e8f0', 500, 330)
+    drawText(ctx, seat.studentId, margin + 470, y + 22, 12, '#f1f5f9', 600, 200)
+  })
+  strokeRoundedRect(ctx, margin, tableY, contentWidth, tableHeaderHeight + rows.length * rowHeight, 10, '#243449')
+
+  const noticeY = tableY + tableHeaderHeight + rows.length * rowHeight + 24
+  fillRoundedRect(ctx, margin, noticeY, contentWidth, noticeHeight, 12, '#2b2318')
+  strokeRoundedRect(ctx, margin, noticeY, contentWidth, noticeHeight, 12, '#b45309')
+  fillRoundedRect(ctx, margin, noticeY + 8, 4, 82, 2, accent)
+  drawText(ctx, 'IMPORTANT NOTICE', margin + 22, noticeY + 23, 11, '#fbbf24', 700)
+  setFont(ctx, 12, 500)
+  const disclaimerLines = wrapText(ctx, RECEIPT_DISCLAIMER, contentWidth - 44)
+  disclaimerLines.slice(0, 3).forEach((line, i) => {
+    ctx.fillStyle = '#fde68a'
+    ctx.fillText(line, margin + 22, noticeY + 42 + i * 16)
+  })
+  const platformUrl = data.siteUrl?.trim() || import.meta.env.VITE_PUBLIC_SITE_URL || window.location.origin
+  setFont(ctx, 11, 600)
+  ctx.fillStyle = accent
+  ctx.fillText(truncateToWidth(ctx, `Verify at ${platformUrl}`, contentWidth - 44), margin + 22, noticeY + 92)
+  return canvas
+}
+
 export const createReceiptCanvas = (data: ReceiptData): HTMLCanvasElement => {
+  if (data.bookingType === 'Group' && data.seats.length > 2) return createGroupReceiptCanvas(data)
   const canvas = document.createElement('canvas')
   canvas.width = WIDTH
   canvas.height = HEIGHT
@@ -252,6 +372,14 @@ export const createReceiptCanvas = (data: ReceiptData): HTMLCanvasElement => {
   drawText(ctx, data.bookingType, pillX + pillWidth / 2, 151, 13, accent, 700)
   ctx.textAlign = 'left'
 
+  if (data.seats.some((seat) => seat.isBusLeader === true)) {
+    fillRoundedRect(ctx, pillX, 168, pillWidth, 24, 12, 'rgba(245, 158, 11, 0.16)')
+    strokeRoundedRect(ctx, pillX, 168, pillWidth, 24, 12, 'rgba(245, 158, 11, 0.55)')
+    ctx.textAlign = 'center'
+    drawText(ctx, 'BUS LEADER', pillX + pillWidth / 2, 184, 10, '#fbbf24', 700)
+    ctx.textAlign = 'left'
+  }
+
   drawText(ctx, 'PASSENGERS', margin, 233, 11, '#94a3b8', 700)
   ctx.textAlign = 'right'
   drawText(
@@ -312,6 +440,18 @@ export const createReceiptCanvas = (data: ReceiptData): HTMLCanvasElement => {
   )
 
   return canvas
+}
+
+export const generateGroupReceiptPng = (data: ReceiptData): string => {
+  const payload = { ...data, bookingType: 'Group' as const }
+  const filename = `batch-trip-group-${groupRef(payload.bookingGroupId) || 'receipt'}.png`
+  const link = document.createElement('a')
+  link.href = createGroupReceiptCanvas(payload).toDataURL('image/png')
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  return filename
 }
 
 export const downloadReceipt = (data: ReceiptData): string => {

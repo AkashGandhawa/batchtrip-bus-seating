@@ -53,7 +53,7 @@ export function useBusData({ pauseRefresh = false }: { pauseRefresh?: boolean } 
     if (busIds.length > 0) {
       const { data: reservationRows, error: reservationsError } = await supabase
         .from('public_reservations')
-        .select('id, bus_id, seat_code, student_name, booking_group_id, booking_type, created_at')
+        .select('id, bus_id, seat_code, student_name, booking_group_id, booking_type, is_bus_leader, created_at')
         .in('bus_id', busIds)
 
       if (reservationsError) throw reservationsError

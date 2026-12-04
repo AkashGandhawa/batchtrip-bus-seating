@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { Disc3, DoorOpen, Eye, EyeOff, HeartHandshake, Link2, Lock, Shield, Users, X } from 'lucide-react'
+import { Crown, Disc3, DoorOpen, Eye, EyeOff, HeartHandshake, Link2, Lock, Shield, Users, X } from 'lucide-react'
 import type { BookingType, Bus, PublicReservation } from '../types/bus'
 import { getRowSeatBlocks, isSeatDisabled, normalizeSeatStatus } from '../lib/seatLayout'
 import BookingTypeBadge from './BookingTypeBadge'
@@ -62,6 +62,17 @@ function BookingDetails({
             <BookingTypeBadge bookingType={bookingType} compact />
           </dd>
         </div>
+        {reservation.is_bus_leader === true && (
+          <div className="flex items-center justify-between gap-3">
+            <dt className="text-slate-500">Role</dt>
+            <dd>
+              <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/50 bg-amber-400/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-200">
+                <Crown className="h-3 w-3" aria-hidden="true" />
+                Bus Leader
+              </span>
+            </dd>
+          </div>
+        )}
       </dl>
     </div>
   )
@@ -380,7 +391,7 @@ export default function BusSeatMap({
                       disabled={(isDisabled && !isBooked) || (isCoupleIsolated && !isSelected)}
                       aria-label={
                         isBooked
-                          ? `Seat ${seatCode} is booked. View booking details`
+                          ? `Seat ${seatCode} is booked${reservation?.is_bus_leader === true ? ' for the bus leader' : ''}. View booking details`
                           : isDisabled
                             ? `Seat ${seatCode} is reserved for backup or luggage`
                             : isCoupleIsolated
@@ -429,6 +440,9 @@ export default function BusSeatMap({
                           )}
                           {bookedType === 'group' && (
                             <Users className="absolute left-1 top-1 h-3 w-3 text-red-200/70" aria-hidden="true" />
+                          )}
+                          {reservation?.is_bus_leader === true && (
+                            <Crown className="absolute bottom-1 right-1 h-3 w-3 text-amber-300" aria-hidden="true" />
                           )}
                           <span className="leading-none">{seatCode}</span>
                           {showNames && reservation && (

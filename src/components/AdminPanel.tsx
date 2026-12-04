@@ -5,6 +5,7 @@ import {
   AlertCircle,
   Check,
   Copy,
+  Crown,
   Download,
   Eye,
   EyeOff,
@@ -51,6 +52,7 @@ type Tab = 'reservations' | 'messages' | 'builder'
 type CoachMode = 'standard' | 'luxury'
 type TemplateId = 'front' | 'row' | 'rear' | 'back'
 type MessageId = 'launch' | 'reminder' | 'assignment'
+type PageSizeSelection = 10 | 25 | 50 | 100 | 'all' | 'custom'
 type SavedMessages = Partial<Record<MessageId, string>>
 type EditDraft = {
   reservation: Reservation
@@ -231,7 +233,7 @@ const MESSAGE_TEMPLATES: {
     id: 'assignment',
     label: '3 · Final Bus Assignment & Boarding Notice',
     description:
-      'Share registration numbers, display names, and accent colours for final boarding checks.',
+      'Share registration numbers, display names, and accent colours for final boarding checks. {bus_leaders} inserts the assigned leaders.',
   },
 ]
 
@@ -450,6 +452,9 @@ const buildMessages = (buses: Bus[], reservations: Reservation[]) => {
       'Bus assignments:',
       assignmentList,
       '',
+      'Assigned bus leaders:',
+      '{bus_leaders}',
+      '',
       `Overall: ${bookedSeats} seats booked · ${availableSeats} available.`,
       '',
       'Please travel with your assigned bus only.',
@@ -489,9 +494,14 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
   const [busLayoutDraft, setBusLayoutDraft] = useState<LayoutCell[][] | null>(null)
   const [savedMessages, setSavedMessages] = useState<SavedMessages>(readSavedMessages)
   const [copiedMessageId, setCopiedMessageId] = useState<MessageId | null>(null)
+  const [messageBusFilter, setMessageBusFilter] = useState('all')
   const [adminBuses, setAdminBuses] = useState<Bus[]>(buses)
   const [adminReservations, setAdminReservations] = useState<Reservation[]>([])
   const [adminReservationsLoading, setAdminReservationsLoading] = useState(false)
+  const [currentPage, setCurrentPage] = useState(1)
+  const [pageSizeSelection, setPageSizeSelection] =
+    useState<PageSizeSelection>(25)
+  const [customPageSize, setCustomPageSize] = useState(15)
   const [bookingSettings, setBookingSettings] = useState({ group_min_seats: 3, group_max_seats: null as number | null })
   const [settingsMode, setSettingsMode] = useState<'full' | 'fixed'>('full')
   const [settingsFixedMax, setSettingsFixedMax] = useState(5)
@@ -646,6 +656,64 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
     return groups
   }, [adminReservations])
 
+  const assignedLeadersByBus = useMemo(() => {
+    const groups = new Map<string, Reservation[]>()
+    for (const reservation of adminReservations) {
+      if (reservation.is_bus_leader !== true) continue
+      const group = groups.get(reservation.bus_id) ?? []
+      group.push(reservation)
+      groups.set(reservation.bus_id, group)
+    }
+    for (const group of groups.values()) {
+      group.sort((a, b) =>
+        a.seat_code.localeCompare(b.seat_code, undefined, { numeric: true }),
+      )
+    }
+    return groups
+  }, [adminReservations])
+
+  const leaderSummaryGroups = useMemo(
+    () =>
+      adminBuses
+        .filter((bus) => assignedLeadersByBus.has(bus.id))
+        .map((bus) => ({
+          bus,
+          leaders: assignedLeadersByBus.get(bus.id) ?? [],
+        })),
+    [adminBuses, assignedLeadersByBus],
+  )
+
+  const busLeadersText = useMemo(() => {
+    const leaders = adminReservations.filter(
+      (reservation) =>
+        reservation.is_bus_leader === true &&
+        (messageBusFilter === 'all' || reservation.bus_id === messageBusFilter),
+    )
+    if (leaders.length === 0) return '• No bus leaders assigned yet.'
+
+    return [...leaders]
+      .sort((a, b) => {
+        const busCompare = (busNames.get(a.bus_id) ?? '').localeCompare(
+          busNames.get(b.bus_id) ?? '',
+        )
+        if (busCompare !== 0) return busCompare
+        return a.seat_code.localeCompare(b.seat_code, undefined, { numeric: true })
+      })
+      .map((reservation) => {
+        const seat = `Seat ${reservation.seat_code}`
+        return messageBusFilter === 'all'
+          ? `• ${busNames.get(reservation.bus_id) ?? 'Unknown Bus'} — ${reservation.student_name} (${seat})`
+          : `• ${reservation.student_name} (${seat})`
+      })
+      .join('\n')
+  }, [adminReservations, busNames, messageBusFilter])
+
+  const resolveMessagePlaceholders = useCallback(
+    (message: string) =>
+      message.replace(/\{bus_leaders\}/gi, () => busLeadersText),
+    [busLeadersText],
+  )
+
   const activeBuses = useMemo(() => adminBuses.filter((bus) => bus.is_active), [adminBuses])
 
   const bookingsPerBus = useMemo(() => {
@@ -668,6 +736,19 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
       }),
     [adminReservations, busFilter, normalizedSearch],
   )
+
+  const totalFiltered = filteredReservations.length
+  const effectivePageSize =
+    pageSizeSelection === 'all'
+      ? Math.max(totalFiltered, 1)
+      : pageSizeSelection === 'custom'
+        ? Math.max(1, Math.trunc(customPageSize))
+        : pageSizeSelection
+  const totalPages = Math.max(1, Math.ceil(totalFiltered / effectivePageSize))
+  const safeCurrentPage = Math.min(Math.max(currentPage, 1), totalPages)
+  const pageStart = (safeCurrentPage - 1) * effectivePageSize
+  const pageEnd = Math.min(pageStart + effectivePageSize, totalFiltered)
+  const paginatedReservations = filteredReservations.slice(pageStart, pageEnd)
 
   const editBus = editing ? buses.find((bus) => bus.id === editing.busId) : undefined
   const editBusOptions = editing
@@ -734,7 +815,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
     const message = savedMessages[id] ?? liveMessages[id]
     persistMessages({ ...savedMessages, [id]: message })
     try {
-      await copyText(message)
+      await copyText(resolveMessagePlaceholders(message))
       setCopiedMessageId(id)
     } catch {
       setCopiedMessageId(null)
@@ -802,6 +883,37 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
 
     setPendingCancel(null)
     await Promise.all([onRefresh(), refreshAdminReservations(), refreshAdminBuses()])
+  }
+
+  const handleToggleBusLeader = async (reservation: Reservation) => {
+    if (working) return
+    const nextLeader = reservation.is_bus_leader !== true
+    const busName = busNames.get(reservation.bus_id) ?? 'Unknown Bus'
+    const action = nextLeader ? 'Assign' : 'Remove'
+    const confirmed = window.confirm(
+      `${action} ${reservation.student_name} (${reservation.student_id}, Seat ${reservation.seat_code}) as a Bus Leader for ${busName}?`,
+    )
+    if (!confirmed) return
+
+    setWorking(true)
+    setActionError(null)
+    const { error } = await supabase
+      .from('reservations')
+      .update({ is_bus_leader: nextLeader })
+      .eq('id', reservation.id)
+    setWorking(false)
+
+    if (error) {
+      setActionError(error.message)
+      return
+    }
+
+    setAdminReservations((current) =>
+      current.map((item) =>
+        item.id === reservation.id ? { ...item, is_bus_leader: nextLeader } : item,
+      ),
+    )
+    await Promise.all([onRefresh(), refreshAdminReservations()])
   }
 
   const openEditor = (reservation: Reservation) => {
@@ -1008,7 +1120,15 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
   }
 
   const downloadReservationsCsv = (rows: Reservation[]) => {
-    const header = ['Bus', 'Seat', 'Student Name', 'Index Number', 'Booking Type', 'Booked At']
+    const header = [
+      'Bus',
+      'Seat',
+      'Student Name',
+      'Index Number',
+      'Booking Type',
+      'Bus Leader',
+      'Booked At',
+    ]
     const escape = (value: string) => `"${value.replaceAll('"', '""')}"`
     const lines = rows.map((reservation) =>
       [
@@ -1017,6 +1137,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
         reservation.student_name,
         reservation.student_id,
         bookingTypeLabel(bookingTypeFor(reservation)),
+        reservation.is_bus_leader ? 'Yes' : 'No',
         formatDate(reservation.created_at),
       ]
         .map(escape)
@@ -1441,7 +1562,10 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                   <span className="mb-1 block text-[11px] text-slate-400">Bus</span>
                   <select
                     value={busFilter}
-                    onChange={(event) => setBusFilter(event.target.value)}
+                    onChange={(event) => {
+                      setBusFilter(event.target.value)
+                      setCurrentPage(1)
+                    }}
                     className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200 focus:border-teal-500 focus:outline-none"
                   >
                     <option value="all">All Buses</option>
@@ -1457,10 +1581,55 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                   <input
                     type="text"
                     value={search}
-                    onChange={(event) => setSearch(event.target.value)}
+                    onChange={(event) => {
+                      setSearch(event.target.value)
+                      setCurrentPage(1)
+                    }}
                     placeholder="Name, index number, or seat code"
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200 placeholder:text-slate-600 focus:border-teal-500 focus:outline-none"
                   />
+                </label>
+                <label className="block">
+                  <span className="mb-1 block text-[11px] text-slate-400">
+                    Rows per page
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={String(pageSizeSelection)}
+                      onChange={(event) => {
+                        const next = event.target.value
+                        setPageSizeSelection(
+                          next === 'all' || next === 'custom'
+                            ? next
+                            : (Number(next) as PageSizeSelection),
+                        )
+                        setCurrentPage(1)
+                      }}
+                      className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200 focus:border-teal-500 focus:outline-none"
+                    >
+                      <option value="10">10</option>
+                      <option value="25">25</option>
+                      <option value="50">50</option>
+                      <option value="100">100</option>
+                      <option value="all">All</option>
+                      <option value="custom">Custom…</option>
+                    </select>
+                    {pageSizeSelection === 'custom' && (
+                      <input
+                        type="number"
+                        min={1}
+                        value={customPageSize}
+                        onChange={(event) => {
+                          setCustomPageSize(
+                            Math.max(1, Math.trunc(Number(event.target.value) || 1)),
+                          )
+                          setCurrentPage(1)
+                        }}
+                        aria-label="Custom rows per page"
+                        className="w-20 rounded-lg border border-slate-700 bg-slate-950 px-2 py-2 text-xs text-slate-200 focus:border-teal-500 focus:outline-none"
+                      />
+                    )}
+                  </div>
                 </label>
                 <button
                   type="button"
@@ -1478,8 +1647,64 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                 </p>
               )}
 
+              {leaderSummaryGroups.length > 0 && (
+                <section className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-4">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Crown className="h-4 w-4 text-amber-300" />
+                    <h3 className="text-sm font-semibold text-amber-100">
+                      Assigned Bus Leaders
+                    </h3>
+                    <span className="rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-200">
+                      {leaderSummaryGroups.reduce(
+                        (total, group) => total + group.leaders.length,
+                        0,
+                      )}
+                    </span>
+                  </div>
+                  <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                    {leaderSummaryGroups.map(({ bus, leaders }) => (
+                      <div
+                        key={bus.id}
+                        className="rounded-lg border border-slate-800 bg-slate-950/50 p-3"
+                      >
+                        <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                          {bus.name}
+                        </p>
+                        <ul className="mt-2 space-y-1.5">
+                          {leaders.map((leader) => (
+                            <li
+                              key={leader.id}
+                              className="flex items-center justify-between gap-2 rounded-md bg-amber-400/5 px-2 py-1"
+                            >
+                              <div className="min-w-0">
+                                <p className="truncate text-xs font-medium text-amber-100">
+                                  {leader.student_name}
+                                </p>
+                                <p className="text-[10px] text-slate-400">
+                                  {leader.student_id} · Seat {leader.seat_code}
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={working}
+                                title="Remove this bus leader"
+                                aria-label={`Remove ${leader.student_name} as bus leader`}
+                                onClick={() => void handleToggleBusLeader(leader)}
+                                className="shrink-0 rounded-md border border-amber-500/30 px-2 py-0.5 text-sm leading-none text-amber-300 transition hover:bg-amber-500/15 disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                ×
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              )}
+
               <div className="overflow-x-auto rounded-xl border border-slate-800">
-                <table className="w-full min-w-[760px] text-left text-xs">
+                <table className="w-full min-w-[880px] text-left text-xs">
                   <thead className="bg-slate-950/60 text-[10px] uppercase tracking-wider text-slate-500">
                     <tr>
                       <th className="px-3 py-2.5">Bus</th>
@@ -1487,12 +1712,13 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                       <th className="px-3 py-2.5">Student Name</th>
                       <th className="px-3 py-2.5">Index Number</th>
                       <th className="px-3 py-2.5">Type</th>
+                      <th className="px-3 py-2.5">Leader</th>
                       <th className="px-3 py-2.5">Booked At</th>
                       <th className="px-3 py-2.5">Action</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800">
-                    {filteredReservations.map((reservation) => {
+                    {paginatedReservations.map((reservation) => {
                       const group =
                         reservationsByGroup.get(reservation.booking_group_id) ?? [
                           reservation,
@@ -1518,6 +1744,26 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                           <td className="px-3 py-2.5">
                             <BookingTypeBadge bookingType={bookingType} compact />
                           </td>
+                          <td className="px-3 py-2.5">
+                            <button
+                              type="button"
+                              disabled={working}
+                              onClick={() => void handleToggleBusLeader(reservation)}
+                              title={
+                                reservation.is_bus_leader
+                                  ? 'Remove this student as bus leader'
+                                  : 'Make this student the bus leader'
+                              }
+                              className={`inline-flex items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                                reservation.is_bus_leader
+                                  ? 'border-amber-400/60 bg-amber-400/15 text-amber-200 hover:bg-amber-400/25'
+                                  : 'border-slate-700 bg-slate-900 text-slate-400 hover:border-amber-400/50 hover:text-amber-200'
+                              }`}
+                            >
+                              <Crown className="h-3 w-3" />
+                              {reservation.is_bus_leader ? 'Bus Leader' : 'Make Leader'}
+                            </button>
+                          </td>
                           <td className="whitespace-nowrap px-3 py-2.5 text-slate-400">
                             {formatDate(reservation.created_at)}
                           </td>
@@ -1538,6 +1784,8 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                                         seatCode: reservation.seat_code,
                                         studentName: reservation.student_name,
                                         studentId: reservation.student_id,
+                                        isBusLeader:
+                                          reservation.is_bus_leader === true,
                                       },
                                     ],
                                     bookedAt: reservation.created_at,
@@ -1559,11 +1807,14 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                                       busAccentHex: bus?.accent_color,
                                       bookingType: 'Group',
                                       bookingGroupId: reservation.booking_group_id,
-                                      groupLeaderName: group[0]?.student_name,
+                                      groupLeaderName:
+                                        group.find((item) => item.is_bus_leader)?.student_name ??
+                                        group[0]?.student_name,
                                       seats: group.map((item) => ({
                                         seatCode: item.seat_code,
                                         studentName: item.student_name,
                                         studentId: item.student_id,
+                                        isBusLeader: item.is_bus_leader === true,
                                       })),
                                       bookedAt: reservation.created_at,
                                     })
@@ -1599,15 +1850,41 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                     })}
                   </tbody>
                 </table>
-                {filteredReservations.length === 0 && (
+                {totalFiltered === 0 && (
                   <p className="px-4 py-8 text-center text-xs text-slate-500">
                     No reservations match the current filters.
                   </p>
                 )}
               </div>
-              <p className="text-[11px] text-slate-500">
-                Showing {filteredReservations.length} of {adminReservations.length} reservations
-              </p>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <p className="text-[11px] text-slate-500">
+                  Showing {totalFiltered === 0 ? 0 : pageStart + 1}–{pageEnd} of{' '}
+                  {totalFiltered} reservations
+                </p>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={safeCurrentPage <= 1}
+                    onClick={() => setCurrentPage(Math.max(1, safeCurrentPage - 1))}
+                    className="rounded-lg border border-slate-700 px-3 py-1.5 text-[11px] font-medium text-slate-300 transition hover:border-teal-500/50 hover:text-teal-300 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    Previous
+                  </button>
+                  <span className="min-w-28 text-center text-[11px] text-slate-400">
+                    Page {safeCurrentPage} of {totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={safeCurrentPage >= totalPages}
+                    onClick={() =>
+                      setCurrentPage(Math.min(totalPages, safeCurrentPage + 1))
+                    }
+                    className="rounded-lg border border-slate-700 px-3 py-1.5 text-[11px] font-medium text-slate-300 transition hover:border-teal-500/50 hover:text-teal-300 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
 
               <section className="rounded-xl border border-rose-900/60 bg-rose-950/20 p-4">
                 <div className="flex flex-wrap items-start justify-between gap-3">
@@ -1645,10 +1922,39 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                   Edit any message, reset it to refresh live data, then copy it into your
                   WhatsApp or Telegram batch group.
                 </p>
+                <div className="mt-3 flex flex-wrap items-end gap-3 rounded-lg border border-slate-800 bg-slate-900/60 p-3">
+                  <label className="block">
+                    <span className="mb-1 block text-[11px] text-slate-400">
+                      Bus for {'{bus_leaders}'}
+                    </span>
+                    <select
+                      value={messageBusFilter}
+                      onChange={(event) => setMessageBusFilter(event.target.value)}
+                      className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200 focus:border-teal-500 focus:outline-none"
+                    >
+                      <option value="all">All Buses</option>
+                      {adminBuses.map((bus) => (
+                        <option key={bus.id} value={bus.id}>
+                          {bus.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <p className="min-w-52 flex-1 text-[11px] leading-relaxed text-slate-500">
+                    Add the optional{' '}
+                    <code className="rounded bg-slate-800 px-1 py-0.5 text-teal-300">
+                      {'{bus_leaders}'}
+                    </code>{' '}
+                    token anywhere in a message. It is replaced with the assigned leader
+                    names and seat numbers when you copy the message.
+                  </p>
+                </div>
               </div>
 
               {MESSAGE_TEMPLATES.map((template) => {
-                const message = savedMessages[template.id] ?? liveMessages[template.id]
+                const rawMessage =
+                  savedMessages[template.id] ?? liveMessages[template.id]
+                const hasLeadersToken = /\{bus_leaders\}/i.test(rawMessage)
                 const copied = copiedMessageId === template.id
                 return (
                   <section
@@ -1673,10 +1979,24 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                     </div>
                     <textarea
                       rows={8}
-                      value={message}
+                      value={rawMessage}
                       onChange={(event) => updateMessage(template.id, event.target.value)}
                       className="mt-3 w-full resize-y rounded-lg border border-slate-700 bg-slate-950 px-3 py-2.5 text-xs leading-relaxed text-slate-200 placeholder:text-slate-600 focus:border-teal-500 focus:outline-none focus:ring-1 focus:ring-teal-500/40"
                     />
+                    {hasLeadersToken && (
+                      <div className="mt-2 rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2">
+                        <p className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-amber-300">
+                          <Crown className="h-3 w-3" />
+                          Live {'{bus_leaders}'} preview ·{' '}
+                          {messageBusFilter === 'all'
+                            ? 'All buses'
+                            : busNames.get(messageBusFilter) ?? 'Selected bus'}
+                        </p>
+                        <pre className="mt-1 whitespace-pre-wrap font-sans text-[11px] leading-relaxed text-slate-300">
+                          {busLeadersText}
+                        </pre>
+                      </div>
+                    )}
                     <div className="mt-3 flex flex-wrap gap-2">
                       <button
                         type="button"

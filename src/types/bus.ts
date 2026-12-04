@@ -30,6 +30,7 @@ export interface Reservation {
   student_name: string
   booking_group_id: string
   booking_type: BookingType
+  is_bus_leader: boolean
   created_at: string
 }
 

@@ -6,6 +6,7 @@ export type ReceiptPassenger = {
   seatCode: string
   studentName: string
   studentId: string
+  isBusLeader?: boolean
 }
 
 export type ReceiptData = {
@@ -370,6 +371,14 @@ export const createReceiptCanvas = (data: ReceiptData): HTMLCanvasElement => {
   ctx.textAlign = 'center'
   drawText(ctx, data.bookingType, pillX + pillWidth / 2, 151, 13, accent, 700)
   ctx.textAlign = 'left'
+
+  if (data.seats.some((seat) => seat.isBusLeader === true)) {
+    fillRoundedRect(ctx, pillX, 168, pillWidth, 24, 12, 'rgba(245, 158, 11, 0.16)')
+    strokeRoundedRect(ctx, pillX, 168, pillWidth, 24, 12, 'rgba(245, 158, 11, 0.55)')
+    ctx.textAlign = 'center'
+    drawText(ctx, 'BUS LEADER', pillX + pillWidth / 2, 184, 10, '#fbbf24', 700)
+    ctx.textAlign = 'left'
+  }
 
   drawText(ctx, 'PASSENGERS', margin, 233, 11, '#94a3b8', 700)
   ctx.textAlign = 'right'

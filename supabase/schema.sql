@@ -36,12 +36,15 @@ CREATE TABLE IF NOT EXISTS public.reservations (
   student_name TEXT NOT NULL,
   booking_group_id UUID NOT NULL,
   booking_type TEXT NOT NULL DEFAULT 'single' CHECK (booking_type IN ('single', 'couple', 'group')),
+  is_bus_leader BOOLEAN NOT NULL DEFAULT false,
   created_at TIMESTAMPTZ DEFAULT now(),
   UNIQUE (bus_id, seat_code)
 );
 
 ALTER TABLE public.reservations
   ADD COLUMN IF NOT EXISTS booking_type TEXT NOT NULL DEFAULT 'single';
+ALTER TABLE public.reservations
+  ADD COLUMN IF NOT EXISTS is_bus_leader BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE public.reservations
   DROP CONSTRAINT IF EXISTS reservations_booking_type_check;
 ALTER TABLE public.reservations
@@ -122,6 +125,7 @@ SELECT
   r.student_name,
   r.booking_group_id,
   r.booking_type,
+  r.is_bus_leader,
   r.created_at
 FROM public.reservations AS r;
 
@@ -317,6 +321,8 @@ $$;
 REVOKE ALL ON FUNCTION public.book_seats(UUID, JSONB) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.book_seats(UUID, JSONB) TO anon, authenticated;
 
+DROP FUNCTION IF EXISTS public.lookup_booking_by_index(TEXT);
+
 CREATE OR REPLACE FUNCTION public.lookup_booking_by_index(p_student_id TEXT)
 RETURNS TABLE (
   id UUID,
@@ -326,6 +332,7 @@ RETURNS TABLE (
   student_name TEXT,
   booking_group_id UUID,
   booking_type TEXT,
+  is_bus_leader BOOLEAN,
   created_at TIMESTAMPTZ
 )
 LANGUAGE sql
@@ -346,6 +353,7 @@ AS $$
     r.student_name,
     r.booking_group_id,
     r.booking_type,
+    r.is_bus_leader,
     r.created_at
   FROM public.reservations AS r
   INNER JOIN matched AS m ON m.booking_group_id = r.booking_group_id
@@ -397,6 +405,24 @@ CREATE TRIGGER trg_notify_bus_change
 AFTER INSERT OR UPDATE OR DELETE ON public.buses
 FOR EACH ROW
 EXECUTE FUNCTION public.notify_bus_change();
+
+CREATE OR REPLACE FUNCTION public.reset_bus_leader_on_bus_change()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  IF NEW.bus_id IS DISTINCT FROM OLD.bus_id THEN
+    NEW.is_bus_leader := false;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_reset_bus_leader_on_bus_change ON public.reservations;
+CREATE TRIGGER trg_reset_bus_leader_on_bus_change
+BEFORE UPDATE OF bus_id ON public.reservations
+FOR EACH ROW
+EXECUTE FUNCTION public.reset_bus_leader_on_bus_change();
 
 ALTER PUBLICATION supabase_realtime DROP TABLE IF EXISTS public.reservations;
 

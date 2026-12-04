@@ -3,6 +3,7 @@ import type { Session } from '@supabase/supabase-js'
 import {
   BusFront,
   CheckCircle2,
+  Crown,
   Download,
   Loader2,
   Search,
@@ -152,6 +153,21 @@ export default function App() {
     return seats
   }, [reservations, activeBus])
 
+  const activeBusLeaders = useMemo(
+    () =>
+      reservations
+        .filter(
+          (reservation) =>
+            activeBus &&
+            reservation.bus_id === activeBus.id &&
+            reservation.is_bus_leader === true,
+        )
+        .sort((a, b) =>
+          a.seat_code.localeCompare(b.seat_code, undefined, { numeric: true }),
+        ),
+    [reservations, activeBus],
+  )
+
   const stolenSeats = useMemo(
     () => selectedSeats.filter((seat) => Boolean(bookedSeatsByCode[seat])),
     [selectedSeats, bookedSeatsByCode],
@@ -235,7 +251,7 @@ export default function App() {
 
       const { data: groupRows, error: groupError } = await supabase
         .from('public_reservations')
-        .select('id, bus_id, seat_code, student_name, booking_group_id, booking_type, created_at')
+        .select('id, bus_id, seat_code, student_name, booking_group_id, booking_type, is_bus_leader, created_at')
         .eq('booking_group_id', match.booking_group_id)
 
       if (cancelled) return
@@ -297,7 +313,7 @@ export default function App() {
       }
       const { data: groupRows, error: groupError } = await supabase
         .from('public_reservations')
-        .select('id, bus_id, seat_code, student_name, booking_group_id, booking_type, created_at')
+        .select('id, bus_id, seat_code, student_name, booking_group_id, booking_type, is_bus_leader, created_at')
         .eq('booking_group_id', match.booking_group_id)
       if (groupError) throw groupError
       const seats = ((groupRows ?? []) as PublicReservation[]).map((seat) => ({
@@ -318,6 +334,7 @@ export default function App() {
             seatCode: mySeat.seat_code,
             studentName: mySeat.student_name,
             studentId: id,
+            isBusLeader: mySeat.is_bus_leader === true,
           },
         ],
         bookedAt: mySeat.created_at,
@@ -566,6 +583,29 @@ export default function App() {
                     )}
                   </div>
                 </div>
+                {activeBusLeaders.length > 0 && (
+                  <div className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                    <span className="inline-flex items-center gap-1.5 font-semibold uppercase tracking-wide text-amber-300">
+                      <Crown className="h-3.5 w-3.5" aria-hidden="true" />
+                      {activeBusLeaders.length === 1 ? 'Bus Leader' : 'Bus Leaders'}
+                    </span>
+                    {activeBusLeaders.map((leader, index) => (
+                      <span key={leader.id} className="inline-flex items-center gap-2">
+                        {index > 0 && (
+                          <span aria-hidden="true" className="text-amber-400/40">
+                            •
+                          </span>
+                        )}
+                        <span className="font-medium text-amber-100">
+                          {leader.student_name}
+                        </span>
+                        <span className="rounded bg-amber-400/15 px-1.5 py-0.5 font-semibold text-amber-200">
+                          Seat {leader.seat_code}
+                        </span>
+                      </span>
+                    ))}
+                  </div>
+                )}
                 <BusSeatMap
                   bus={activeBus}
                   bookedSeatsByCode={bookedSeatsByCode}
@@ -788,6 +828,12 @@ export default function App() {
                             {item.student_id ?? 'Not available'}
                           </span>
                         </p>
+                        {item.is_bus_leader === true && (
+                          <span className="mt-1 inline-flex items-center gap-1 rounded-full border border-amber-400/50 bg-amber-400/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-200">
+                            <Crown className="h-3 w-3" aria-hidden="true" />
+                            Bus Leader
+                          </span>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -815,6 +861,7 @@ export default function App() {
                           seatCode: item.seat_code,
                           studentName: item.student_name,
                           studentId: item.student_id ?? normalizedLookupId,
+                          isBusLeader: item.is_bus_leader === true,
                         })),
                         bookedAt: lookupResult.created_at,
                       })

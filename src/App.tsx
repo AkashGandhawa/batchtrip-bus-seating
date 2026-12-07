@@ -3,9 +3,11 @@ import type { Session } from '@supabase/supabase-js'
 import {
   BusFront,
   CheckCircle2,
+  Clock3,
   Crown,
   Download,
   Loader2,
+  Lock,
   Search,
   Shield,
   Ticket,
@@ -13,6 +15,7 @@ import {
 } from 'lucide-react'
 import AdminPanel from './components/AdminPanel'
 import BookingPanel from './components/BookingPanel'
+import BusPassengerRoster from './components/BusPassengerRoster'
 import BusSeatMap from './components/BusSeatMap'
 import PolicyModal from './components/PolicyModal'
 import type { PolicyKind } from './components/PolicyModal'
@@ -20,6 +23,12 @@ import { useBusData } from './hooks/useBusData'
 
 import { getBusColorThemeForBus } from './lib/busColors'
 import { getBookableSeatCount, isSeatCodeDisabled } from './lib/seatLayout'
+
+const formatBusLabel = (bus: { name: string; display_name?: string | null }) => {
+  const dn = bus.display_name?.trim()
+  return dn && dn !== bus.name ? `${bus.name} · ${dn}` : bus.name
+}
+
 import {
   downloadReceipt,
   EXPRESSWAY_SAFETY_NOTICE,
@@ -28,11 +37,55 @@ import { supabase } from './lib/supabase'
 import type { BookingType, Bus, PublicReservation } from './types/bus'
 
 type BookingMode = BookingType
-type Route = '/' | '/admin'
+type Route = '/' | '/v0' | '/admin'
 type LookupSeat = PublicReservation & { student_id?: string }
 
-const routeForPath = (pathname: string): Route =>
-  pathname.replace(/\/+$/, '') === '/admin' ? '/admin' : '/'
+const routeForPath = (pathname: string): Route => {
+  const normalized = pathname.replace(/\/+$/, '') || '/'
+  if (normalized === '/admin') return '/admin'
+  if (normalized === '/v0' || normalized.startsWith('/v0/')) return '/v0'
+  return '/'
+}
+
+const busIsOpen = (bus: Bus, nowMs: number) => {
+  if (!bus.opens_at) return true
+  const t = new Date(bus.opens_at).getTime()
+  if (Number.isNaN(t)) return true
+  return nowMs >= t
+}
+
+const busOpensAtMs = (bus: Bus) => {
+  if (!bus.opens_at) return null
+  const t = new Date(bus.opens_at).getTime()
+  return Number.isNaN(t) ? null : t
+}
+
+const formatOpenTime = (iso: string, tz?: string) => {
+  try {
+    return new Intl.DateTimeFormat('en-LK', {
+      dateStyle: 'medium',
+      timeStyle: 'short',
+      timeZone: tz || 'Asia/Colombo',
+    }).format(new Date(iso))
+  } catch {
+    return new Date(iso).toLocaleString()
+  }
+}
+
+const formatCountdown = (targetMs: number, nowMs: number) => {
+  const diff = Math.max(0, targetMs - nowMs)
+  const totalSec = Math.floor(diff / 1000)
+  const d = Math.floor(totalSec / 86400)
+  const h = Math.floor((totalSec % 86400) / 3600)
+  const m = Math.floor((totalSec % 3600) / 60)
+  const s = totalSec % 60
+  const parts: string[] = []
+  if (d > 0) parts.push(`${d}d`)
+  if (d > 0 || h > 0) parts.push(`${h}h`)
+  parts.push(`${m}m`)
+  parts.push(`${String(s).padStart(2, '0')}s`)
+  return parts.join(' ')
+}
 
 export default function App() {
   const [bookingDraftDirty, setBookingDraftDirty] = useState(false)
@@ -56,10 +109,18 @@ export default function App() {
     routeForPath(window.location.pathname),
   )
   const [session, setSession] = useState<Session | null>(null)
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  const [mainBusId, setMainBusId] = useState<string | null>(null)
   const hasUnsavedDraft = selectedSeats.length > 0 || bookingDraftDirty
+  const isV0Route = route === '/v0'
   const { buses, reservations, bookingSettings, loading, error, refetch } = useBusData({
     pauseRefresh: hasUnsavedDraft,
   })
+
+  useEffect(() => {
+    const t = window.setInterval(() => setNowMs(Date.now()), 1000)
+    return () => window.clearInterval(t)
+  }, [])
 
   useEffect(() => {
     let active = true
@@ -133,15 +194,38 @@ export default function App() {
   const bookedByBus = useMemo(() => {
     const map = new Map<string, Set<string>>()
     for (const reservation of reservations) {
-      if (isSeatCodeDisabled(buses.find((bus) => bus.id === reservation.bus_id)?.layout_matrix ?? [], reservation.seat_code)) {
-        continue
-      }
+      const bus = buses.find((b) => b.id === reservation.bus_id)
+      if (bus && isSeatCodeDisabled(bus.layout_matrix, reservation.seat_code)) continue
       const seats = map.get(reservation.bus_id) ?? new Set<string>()
       seats.add(reservation.seat_code)
       map.set(reservation.bus_id, seats)
     }
     return map
   }, [reservations, buses])
+
+  const busStats = useMemo(() => {
+    return buses.map((bus, index) => {
+      const total = seatTotals.get(bus.id) ?? 0
+      const bookedCount = bookedByBus.get(bus.id)?.size ?? 0
+      const available = Math.max(total - bookedCount, 0)
+      const opensAtMs = busOpensAtMs(bus)
+      const isOpen = busIsOpen(bus, nowMs)
+      const isFull = bookingSettings.lock_full_buses === true && available <= 0
+      const leaders = reservations
+        .filter((r) => r.bus_id === bus.id && r.is_bus_leader === true)
+        .sort((a, b) => a.seat_code.localeCompare(b.seat_code, undefined, { numeric: true }))
+      return { bus, index, total, bookedCount, available, opensAtMs, isOpen, isFull, leaders }
+    })
+  }, [buses, seatTotals, bookedByBus, nowMs, bookingSettings.lock_full_buses, reservations])
+
+  const mainBus = useMemo(() => (mainBusId ? buses.find((b) => b.id === mainBusId) ?? null : null), [buses, mainBusId])
+  const mainBusStats = useMemo(() => (mainBus ? busStats.find((s) => s.bus.id === mainBus.id) ?? null : null), [mainBus, busStats])
+
+  useEffect(() => {
+    if (isV0Route) return
+    if (!mainBusId) return
+    if (!buses.some((b) => b.id === mainBusId)) setMainBusId(null)
+  }, [isV0Route, buses, mainBusId])
 
   const bookedSeatsByCode = useMemo(() => {
     const seats: Record<string, PublicReservation> = {}
@@ -325,6 +409,7 @@ export default function App() {
       const bookingType = mySeat.booking_type ?? (seats.length > 1 ? 'couple' : 'single')
       downloadReceipt({
         busName: bus?.name ?? 'Unknown bus',
+                      busDisplayName: bus?.display_name ?? undefined,
         registrationNumber: bus?.registration_number,
         busAccentHex: bus?.accent_color,
         bookingType: bookingType === 'group' ? 'Group' : bookingType === 'couple' ? 'Couple' : 'Single',
@@ -338,6 +423,8 @@ export default function App() {
           },
         ],
         bookedAt: mySeat.created_at,
+        isV0Mode: isV0Route,
+        hideSeatNumbers: !isV0Route,
       })
     } catch (e) {
       setReceiptError(e instanceof Error ? e.message : 'Failed to download receipt.')
@@ -359,7 +446,9 @@ export default function App() {
                 Hanthana Batch Trip · Bus Seat Picker
               </h1>
               <p className="text-xs text-slate-500">
-                Pick your bus, choose a seat, and reserve instantly.
+                {isV0Route
+                  ? 'Note: You are not required to sit on the exact seat number shown here.'
+                  : 'Pick your bus, enter passenger details, and reserve instantly.'}
               </p>
             </div>
           </div>
@@ -371,8 +460,8 @@ export default function App() {
               className="inline-flex items-center gap-2 rounded-lg border border-teal-500/40 bg-teal-500/10 px-3 py-2 text-xs font-medium text-teal-300 transition hover:bg-teal-500/20"
             >
               <Search className="h-4 w-4" />
-              <span className="hidden sm:inline">My Booking / Check Seat</span>
-              <span className="sm:hidden">Check Seat</span>
+              <span className="hidden sm:inline">{isV0Route ? 'My Booking / Check Seat' : 'My Booking / Check Reservation'}</span>
+              <span className="sm:hidden">{isV0Route ? 'Check Seat' : 'Check Booking'}</span>
             </button>
             <button
               type="button"
@@ -401,14 +490,14 @@ export default function App() {
         {loading ? (
           <div className="flex min-h-[60vh] items-center justify-center gap-3 text-sm text-slate-400">
             <Loader2 className="h-5 w-5 animate-spin text-teal-400" />
-            Loading buses and seats…
+            Loading buses...
           </div>
         ) : error && buses.length === 0 ? (
           <div
             role="alert"
             className="mx-auto max-w-lg rounded-xl border border-rose-900/60 bg-rose-950/40 p-5 text-sm text-rose-200"
           >
-            <p>Could not load seat data: {error}</p>
+            <p>Could not load booking data: {error}</p>
             <button
               type="button"
               onClick={() => void refetch()}
@@ -428,236 +517,304 @@ export default function App() {
                 role="alert"
                 className="mb-4 rounded-xl border border-amber-800/50 bg-amber-950/30 px-4 py-3 text-xs text-amber-200"
               >
-                Live seat updates are temporarily unavailable: {error}
+                {isV0Route ? 'Live seat updates are temporarily unavailable: ' : 'Live booking updates are temporarily unavailable: '}{error}
               </div>
             )}
-            <section className="mb-6">
-              <div className="mb-3 flex flex-wrap items-center justify-start gap-3">
-                <h2 className="text-xs font-semibold uppercase tracking-[0.18em] text-slate-400">
-                  Select a bus
-                </h2>
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-xs text-slate-500">
-                    {buses.length} active {buses.length === 1 ? 'bus' : 'buses'}
-                  </span>
-                  <span
-                    title="Total active seat bookings across all buses"
-                    className="inline-flex items-center gap-1.5 rounded-full border border-slate-700 bg-slate-900 px-2.5 py-0.5 text-xs font-medium text-slate-300"
-                  >
-                    <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-slate-400" />
-                    {reservations.length} total{' '}
-                    {reservations.length === 1 ? 'booking' : 'bookings'}
-                  </span>
-                  <span
-                    title="Seat availability updates automatically in real time"
-                    className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-0.5 text-xs font-medium text-emerald-300"
-                  >
-                    <span aria-hidden="true" className="relative flex h-2 w-2">
-                      <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
-                      <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-400" />
-                    </span>
-                    Live
-                  </span>
-                </div>
-              </div>
-              <div className="-mx-1 flex gap-2 overflow-x-auto px-1 pb-2">
-                {buses.map((bus, index) => {
-                  const total = seatTotals.get(bus.id) ?? 0
-                  const bookedCount = bookedByBus.get(bus.id)?.size ?? 0
-                  const available = Math.max(total - bookedCount, 0)
-                  const isActive = bus.id === activeBus.id
-                  const accent = getBusColorThemeForBus(bus, index)
-
-                  return (
-                    <button
-                      key={bus.id}
-                      type="button"
-                      onClick={() => {
-                        if (bus.id === activeBus.id) return
-                        if (
-                          hasUnsavedDraft &&
-                          !window.confirm(
-                            'You have unsaved booking details. Switch buses and discard them?',
-                          )
-                        ) {
-                          return
-                        }
-                        setActiveBusId(bus.id)
-                        clearSelection()
-                        setBookingDraftDirty(false)
-                      }}
-                      style={isActive ? accent.selectedCardStyle : undefined}
-                      className={`relative min-w-36 shrink-0 overflow-hidden rounded-xl border px-4 py-3 text-left transition ${
-                        isActive
-                          ? `${accent.selectedCardClass} shadow-lg`
-                          : 'border-slate-800 bg-slate-900 hover:border-slate-700 hover:bg-slate-900/70'
-                      }`}
-                    >
-                      <span
-                        aria-hidden="true"
-                        style={accent.topBarStyle}
-                        className={`absolute inset-x-0 top-0 h-1 w-full rounded-t ${accent.barClass}`}
-                      />
-                      <span
-                        style={isActive ? accent.selectedTitleStyle : undefined}
-                        className={`flex items-center gap-2 text-sm font-semibold ${
-                          isActive ? accent.selectedTextClass : 'text-slate-200'
-                        }`}
-                      >
-                        <span
-                          aria-hidden="true"
-                          style={accent.dotStyle}
-                          className={`h-2 w-2 shrink-0 rounded-full ${accent.dotClass}`}
-                        />
-                        <span className="truncate">{bus.name}</span>
+            {isV0Route ? (
+              <>
+                <section className="mb-6">
+                  <div className="mb-3 flex flex-wrap items-center justify-start gap-3">
+                    <h2 className="text-xs font-semibold uppercase tracking-[0.18em] text-slate-400">Select a bus</h2>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs text-slate-500">{buses.length} active {buses.length === 1 ? 'bus' : 'buses'}</span>
+                      <span title="Total active bookings across all buses" className="inline-flex items-center gap-1.5 rounded-full border border-slate-700 bg-slate-900 px-2.5 py-0.5 text-xs font-medium text-slate-300">
+                        <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-slate-400" />
+                        {reservations.length} total {reservations.length === 1 ? 'booking' : 'bookings'}
                       </span>
-                      <span className="mt-1 block truncate text-xs text-slate-400">
-                        {bus.registration_number?.trim() || 'Registration pending'}
+                      <span title={isV0Route ? 'Seat availability updates automatically in real time' : 'Availability updates automatically in real time'} className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-0.5 text-xs font-medium text-emerald-300">
+                        <span aria-hidden="true" className="relative flex h-2 w-2"><span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" /><span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-400" /></span>
+                        Live
                       </span>
-                      <span className="mt-2 block text-sm font-semibold text-slate-200 tabular-nums sm:text-base">
-                        <span className="font-bold text-white">{available}</span> / {total} available
-                      </span>
-                    </button>
-                  )
-                })}
-              </div>
-            </section>
-
-            <section className="mb-6 flex flex-wrap items-center gap-3">
-              <span className="text-xs font-semibold uppercase tracking-[0.18em] text-slate-400">
-                Booking mode
-              </span>
-              <div className="inline-flex flex-wrap rounded-xl border border-slate-800 bg-slate-900 p-1">
-                {(['single', 'couple', 'group'] as const).map((mode) => {
-                  const availableBusSeats = activeBus
-                    ? Math.max((seatTotals.get(activeBus.id) ?? 0) - (bookedByBus.get(activeBus.id)?.size ?? 0), 0)
-                    : 0
-                  const groupMax = bookingSettings.group_max_seats
-                    ? Math.min(bookingSettings.group_max_seats, availableBusSeats)
-                    : availableBusSeats
-                  const groupLabel =
-                    bookingSettings.group_max_seats === null
-                      ? `Group (3+ Seats)`
-                      : `Group (3–${Math.max(3, groupMax)} Seats)`
-                  return (
-                    <button
-                      key={mode}
-                      type="button"
-                      onClick={() => {
-                        setBookingMode(mode)
-                        clearSelection()
-                      }}
-                      className={`rounded-lg px-3 py-2 text-xs font-medium transition ${
-                        bookingMode === mode
-                          ? 'bg-teal-500 text-slate-950'
-                          : 'text-slate-400 hover:text-teal-300'
-                      }`}
-                    >
-                      {mode === 'single'
-                        ? 'Single (1 Seat)'
-                        : mode === 'couple'
-                          ? 'Couple (2 Adjacent Seats)'
-                          : groupLabel}
-                    </button>
-                  )
-                })}
-              </div>
-            </section>
-
-            <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_340px]">
-              <section className="rounded-2xl border border-slate-800 bg-slate-900/40 p-4 sm:p-6">
-                <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-                  <h2 className="text-sm font-semibold text-slate-200">
-                    {activeBus.name} · Seat map
-                  </h2>
-                  <div className="flex flex-col items-end gap-1">
-                    <span className="text-xs text-slate-500">
-                      {selectedSeats.length > 0
-                        ? `Selected: ${selectedSeats.join(', ')}`
-                        : 'Tap a seat to begin'}
-                    </span>
-                    {hasUnsavedDraft && (
-                      <span className="text-[11px] text-amber-300/90">
-                        Live refresh paused while filling details
-                      </span>
-                    )}
+                    </div>
                   </div>
-                </div>
-                {activeBusLeaders.length > 0 && (
-                  <div className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
-                    <span className="inline-flex items-center gap-1.5 font-semibold uppercase tracking-wide text-amber-300">
-                      <Crown className="h-3.5 w-3.5" aria-hidden="true" />
-                      {activeBusLeaders.length === 1 ? 'Bus Leader' : 'Bus Leaders'}
-                    </span>
-                    {activeBusLeaders.map((leader, index) => (
-                      <span key={leader.id} className="inline-flex items-center gap-2">
-                        {index > 0 && (
-                          <span aria-hidden="true" className="text-amber-400/40">
-                            •
+                  <div className="-mx-1 flex gap-2 overflow-x-auto px-1 pb-2">
+                    {buses.map((bus, index) => {
+                      const total = seatTotals.get(bus.id) ?? 0
+                      const bookedCount = bookedByBus.get(bus.id)?.size ?? 0
+                      const available = Math.max(total - bookedCount, 0)
+                      const isActive = bus.id === activeBus?.id
+                      const accent = getBusColorThemeForBus(bus, index)
+                      return (
+                        <button key={bus.id} type="button" onClick={() => {
+                          if (bus.id === activeBus?.id) return
+                          if (hasUnsavedDraft && !window.confirm('You have unsaved booking details. Switch buses and discard them?')) return
+                          setActiveBusId(bus.id); clearSelection(); setBookingDraftDirty(false)
+                        }} style={isActive ? accent.selectedCardStyle : undefined} className={`relative min-w-36 shrink-0 overflow-hidden rounded-xl border px-4 py-3 text-left transition ${isActive ? `${accent.selectedCardClass} shadow-lg` : 'border-slate-800 bg-slate-900 hover:border-slate-700 hover:bg-slate-900/70'}`}>
+                          <span aria-hidden="true" style={accent.topBarStyle} className={`absolute inset-x-0 top-0 h-1 w-full rounded-t ${accent.barClass}`} />
+                          <span style={isActive ? accent.selectedTitleStyle : undefined} className={`flex items-center gap-2 text-sm font-semibold ${isActive ? accent.selectedTextClass : 'text-slate-200'}`}>
+                            <span aria-hidden="true" style={accent.dotStyle} className={`h-2 w-2 shrink-0 rounded-full ${accent.dotClass}`} />
+                            <span className="truncate">{formatBusLabel(bus)}</span>
                           </span>
-                        )}
-                        <span className="font-medium text-amber-100">
-                          {leader.student_name}
-                        </span>
-                        <span className="rounded bg-amber-400/15 px-1.5 py-0.5 font-semibold text-amber-200">
-                          Seat {leader.seat_code}
-                        </span>
-                      </span>
-                    ))}
+                          {bus.registration_number?.trim() && !/pending/i.test(bus.registration_number.trim()) && (
+                            <span className="mt-1 block truncate text-xs text-slate-400">{bus.registration_number.trim()}</span>
+                          )}
+                          <span className="mt-2 block text-sm font-semibold text-slate-200 tabular-nums sm:text-base"><span className="font-bold text-white">{available}</span> / {total} available</span>
+                        </button>
+                      )
+                    })}
                   </div>
-                )}
-                <BusSeatMap
-                  bus={activeBus}
-                  bookedSeatsByCode={bookedSeatsByCode}
-                  bookingMode={bookingMode}
-                  selectedSeats={selectedSeats}
-                  onSelectSeats={handleSelectSeats}
-                  groupMaxSeats={
-                    bookingMode === 'group'
-                      ? Math.max(
-                          3,
-                          bookingSettings.group_max_seats
-                            ? Math.min(
-                                bookingSettings.group_max_seats,
-                                Math.max(
-                                  (seatTotals.get(activeBus.id) ?? 0) -
-                                    (bookedByBus.get(activeBus.id)?.size ?? 0),
-                                  0,
-                                ),
-                              )
-                            : Math.max(
-                                (seatTotals.get(activeBus.id) ?? 0) -
-                                  (bookedByBus.get(activeBus.id)?.size ?? 0),
-                                0,
-                              ),
-                        )
-                      : undefined
-                  }
-                />
-              </section>
+                </section>
 
-              <BookingPanel
-                selectedBus={activeBus}
-                bookingMode={bookingMode}
-                selectedSeats={selectedSeats}
-                stolenSeats={seatConflictSeats}
-                onClearSelection={() => {
-                  clearSelection()
-                  setBookingDraftDirty(false)
-                }}
-                onBookingSuccess={() => {
-                  handleBookingSuccess()
-                  setBookingDraftDirty(false)
-                }}
-                onRefetch={refetch}
-                onDraftDirtyChange={setBookingDraftDirty}
-                bookingSettings={bookingSettings}
-                availableSeats={Math.max(
-                  (seatTotals.get(activeBus.id) ?? 0) - (bookedByBus.get(activeBus.id)?.size ?? 0),
-                  0,
-                )}
-              />
-            </div>
+                <section className="mb-6 flex flex-wrap items-center gap-3">
+                  <span className="text-xs font-semibold uppercase tracking-[0.18em] text-slate-400">Booking mode</span>
+                  <div className="inline-flex flex-wrap rounded-xl border border-slate-800 bg-slate-900 p-1">
+                    {(['single', 'couple', 'group'] as const).map((mode) => {
+                      const availableBusSeats = activeBus ? Math.max((seatTotals.get(activeBus.id) ?? 0) - (bookedByBus.get(activeBus.id)?.size ?? 0), 0) : 0
+                      const groupMin = Math.max(2, Math.min(bookingSettings.group_min_seats || 2, 10))
+                      const groupMax = bookingSettings.group_max_seats ? Math.min(bookingSettings.group_max_seats, availableBusSeats) : availableBusSeats
+                      const groupLabel = bookingSettings.group_max_seats === null ? `Group (${groupMin}+ Seats)` : `Group (${groupMin}-${Math.max(groupMin, groupMax)} Seats)`
+                      return (
+                        <button key={mode} type="button" onClick={() => { setBookingMode(mode); clearSelection() }} className={`rounded-lg px-3 py-2 text-xs font-medium transition ${bookingMode === mode ? 'bg-teal-500 text-slate-950' : 'text-slate-400 hover:text-teal-300'}`}>
+                          {mode === 'single' ? 'Single (1 Seat)' : mode === 'couple' ? 'Couple (2 Adjacent Seats)' : groupLabel}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </section>
+
+                <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_340px]">
+                  <section className="rounded-2xl border border-slate-800 bg-slate-900/40 p-4 sm:p-6">
+                    <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                      <h2 className="text-sm font-semibold text-slate-200">{activeBus.name} — Seat map</h2>
+                      <div className="flex flex-col items-end gap-1">
+                        <span className="text-xs text-slate-500">{selectedSeats.length > 0 ? `Selected: ${selectedSeats.join(', ')}` : 'Tap a seat to begin'}</span>
+                        {hasUnsavedDraft && <span className="text-[11px] text-amber-300/90">Live refresh paused while filling details</span>}
+                      </div>
+                    </div>
+                    {activeBusLeaders.length > 0 && (
+                      <div className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                        <span className="inline-flex items-center gap-1.5 font-semibold uppercase tracking-wide text-amber-300"><Crown className="h-3.5 w-3.5" aria-hidden="true" />{activeBusLeaders.length === 1 ? 'Bus Leader' : 'Bus Leaders'}</span>
+                        {activeBusLeaders.map((leader, index) => (
+                          <span key={leader.id} className="inline-flex items-center gap-2">
+                            {index > 0 && <span aria-hidden="true" className="text-amber-400/40">•</span>}
+                            <span className="font-medium text-amber-100">{leader.student_name}</span>
+                            <span className="rounded bg-amber-400/15 px-1.5 py-0.5 font-semibold text-amber-200">Seat {leader.seat_code}</span>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    <BusSeatMap
+                      bus={activeBus}
+                      bookedSeatsByCode={bookedSeatsByCode}
+                      bookingMode={bookingMode}
+                      selectedSeats={selectedSeats}
+                      onSelectSeats={handleSelectSeats}
+                      groupMaxSeats={bookingMode === 'group' ? Math.max(Math.max(2, Math.min(bookingSettings.group_min_seats || 2, 10)), bookingSettings.group_max_seats ? Math.min(bookingSettings.group_max_seats, Math.max((seatTotals.get(activeBus.id) ?? 0) - (bookedByBus.get(activeBus.id)?.size ?? 0), 0)) : Math.max((seatTotals.get(activeBus.id) ?? 0) - (bookedByBus.get(activeBus.id)?.size ?? 0), 0)) : undefined}
+                    />
+                  </section>
+
+                  <BookingPanel
+                    selectedBus={activeBus}
+                    bookingMode={bookingMode}
+                    selectedSeats={selectedSeats}
+                    stolenSeats={seatConflictSeats}
+                    onClearSelection={() => { clearSelection(); setBookingDraftDirty(false) }}
+                    onBookingSuccess={() => { handleBookingSuccess(); setBookingDraftDirty(false) }}
+                    onRefetch={refetch}
+                    onDraftDirtyChange={setBookingDraftDirty}
+                    bookingSettings={bookingSettings}
+                    availableSeats={Math.max((seatTotals.get(activeBus.id) ?? 0) - (bookedByBus.get(activeBus.id)?.size ?? 0), 0)}
+                    isV0Mode={isV0Route}
+                  />
+                </div>
+              </>
+            ) : (
+              <>
+                <section className="mb-6">
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h2 className="text-xs font-semibold uppercase tracking-[0.18em] text-slate-400">Select a bus</h2>
+                      <p className="mt-1 text-xs text-slate-500">Pick a bus, choose your booking type, and enter passenger details to reserve.</p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs text-slate-500">{buses.length} active {buses.length === 1 ? 'bus' : 'buses'}</span>
+                      <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-700 bg-slate-900 px-2.5 py-0.5 text-xs font-medium text-slate-300"><span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-slate-400" />{reservations.length} total {reservations.length === 1 ? 'booking' : 'bookings'}</span>
+                      <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-0.5 text-xs font-medium text-emerald-300"><span aria-hidden="true" className="relative flex h-2 w-2"><span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" /><span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-400" /></span>Live</span>
+                    </div>
+                  </div>
+
+                  <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                    {busStats.map(({ bus, index, total, available, isOpen, isFull, opensAtMs, leaders }) => {
+                      const accent = getBusColorThemeForBus(bus, index)
+                      const isActive = mainBus?.id === bus.id
+                      const disabled = isFull || !isOpen
+                      return (
+                        <button
+                          key={bus.id}
+                          type="button"
+                          onClick={() => {
+                            if (isActive) return
+                            // On / keep typed passenger details/mode/group size intact when switching buses.
+                            setMainBusId(bus.id)
+                          }}
+                          style={isActive ? accent.selectedCardStyle : undefined}
+                          className={`relative overflow-hidden rounded-2xl border p-4 text-left transition ${isActive ? `${accent.selectedCardClass} shadow-lg` : disabled ? 'border-slate-800/80 bg-slate-900/50' : 'border-slate-800 bg-slate-900 hover:border-slate-700 hover:bg-slate-900/80'}`}
+                        >
+                          <span aria-hidden="true" style={accent.topBarStyle} className={`absolute inset-x-0 top-0 h-1 w-full ${accent.barClass}`} />
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2">
+                                <span aria-hidden="true" style={accent.dotStyle} className={`h-2.5 w-2.5 shrink-0 rounded-full ${accent.dotClass}`} />
+                                <span style={isActive ? accent.selectedTitleStyle : undefined} className={`truncate text-sm font-semibold ${isActive ? accent.selectedTextClass : 'text-slate-100'}`}>{formatBusLabel(bus)}</span>
+                              </div>
+                              {bus.registration_number?.trim() && !/pending/i.test(bus.registration_number.trim()) && (
+                                <p className="mt-1 truncate text-xs text-slate-400">{bus.registration_number.trim()}</p>
+                              )}
+                            </div>
+                            <div className="flex shrink-0 flex-col items-end gap-1">
+                              {isFull ? (
+                                <span className="inline-flex items-center gap-1 rounded-full border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-rose-300"><Lock className="h-3 w-3" />Bus Full</span>
+                              ) : !isOpen ? (
+                                <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-200"><Clock3 className="h-3 w-3" />Scheduled</span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-emerald-300">Open</span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="mt-4 flex items-end justify-between gap-3">
+                            <div>
+                              <p className="text-[10px] uppercase tracking-wider text-slate-500">Spots left</p>
+                              <p className="mt-1 text-lg font-semibold tabular-nums text-slate-100"><span className={available > 0 ? 'text-white' : 'text-rose-300'}>{available}</span><span className="text-sm font-normal text-slate-500"> / {total}</span></p>
+                            </div>
+                            {leaders.length > 0 && (
+                              <div className="max-w-[55%] text-right">
+                                <p className="inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide text-amber-300"><Crown className="h-3 w-3" />{leaders.length === 1 ? 'Leader' : 'Leaders'}</p>
+                                <p className="mt-1 truncate text-[11px] text-amber-100/90">{leaders.map((l) => l.student_name).join(', ')}</p>
+                              </div>
+                            )}
+                          </div>
+
+                          {!isOpen && opensAtMs && bus.opens_at && (
+                            <div className="mt-3 rounded-lg border border-amber-500/25 bg-amber-950/30 px-3 py-2 text-[11px] text-amber-200">
+                              <p className="font-medium">Opens {formatOpenTime(bus.opens_at, bus.open_timezone || 'Asia/Colombo')} ({bus.open_timezone || 'Asia/Colombo'})</p>
+                              <p className="mt-0.5 text-amber-100/80">Starts in {formatCountdown(opensAtMs, nowMs)}</p>
+                            </div>
+                          )}
+                          {isFull && isOpen && (
+                            <p className="mt-3 text-[11px] text-rose-200/90">This bus is fully booked. Pick another bus.</p>
+                          )}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </section>
+
+                <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_380px]">
+                  <section className="order-2 rounded-2xl border border-slate-800 bg-slate-900/40 p-5 sm:p-6 lg:order-1">
+                    {!mainBus || !mainBusStats ? (
+                      <div className="flex min-h-[220px] flex-col items-center justify-center rounded-xl border border-dashed border-slate-700 bg-slate-950/40 p-6 text-center">
+                        <BusFront className="h-8 w-8 text-teal-400/70" />
+                        <h3 className="mt-3 text-sm font-semibold text-slate-100">Choose a bus to continue</h3>
+                        <p className="mt-2 max-w-sm text-xs leading-relaxed text-slate-400">Select an available bus, then enter passenger details to continue.</p>
+                      </div>
+                    ) : (
+                      <div>
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div>
+                            <p className="text-[10px] font-semibold uppercase tracking-[0.2em] text-teal-400">Selected bus</p>
+                            <h2 className="mt-1 text-lg font-semibold text-slate-100">{formatBusLabel(mainBus)}</h2>
+                            {mainBus.registration_number?.trim() && !/pending/i.test(mainBus.registration_number.trim()) && (
+                              <p className="mt-1 text-xs text-slate-400">{mainBus.registration_number.trim()}</p>
+                            )}
+                          </div>
+                          <div className="text-right">
+                            <p className="text-[10px] uppercase tracking-wider text-slate-500">Availability</p>
+                            <p className="mt-1 text-sm font-semibold text-slate-100"><span className="text-white">{mainBusStats.available}</span> / {mainBusStats.total} spots available</p>
+                          </div>
+                        </div>
+
+                        {mainBusStats.leaders.length > 0 && (
+                          <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                            <span className="inline-flex items-center gap-1.5 font-semibold uppercase tracking-wide text-amber-300"><Crown className="h-3.5 w-3.5" aria-hidden="true" />{mainBusStats.leaders.length === 1 ? 'Bus Leader' : 'Bus Leaders'}</span>
+                            {mainBusStats.leaders.map((leader, i) => (
+                              <span key={leader.id} className="inline-flex items-center gap-2">{i > 0 && <span aria-hidden="true" className="text-amber-400/40">•</span>}<span className="font-medium text-amber-100">{leader.student_name}</span></span>
+                            ))}
+                          </div>
+                        )}
+
+                        {!mainBusStats.isOpen && mainBusStats.opensAtMs && mainBus.opens_at && (
+                          <div className="mt-4 rounded-xl border border-amber-500/40 bg-amber-950/30 p-4 text-sm text-amber-100">
+                            <div className="flex items-start gap-3">
+                              <Clock3 className="mt-0.5 h-5 w-5 shrink-0 text-amber-300" />
+                              <div>
+                                <p className="font-semibold">Reservations are not open yet for this bus</p>
+                                <p className="mt-1 text-xs text-amber-200/90">Opens: {formatOpenTime(mainBus.opens_at, mainBus.open_timezone || 'Asia/Colombo')} ({mainBus.open_timezone || 'Asia/Colombo'})</p>
+                                <p className="mt-1 text-xs text-amber-100">Countdown: <span className="font-semibold tabular-nums">{formatCountdown(mainBusStats.opensAtMs, nowMs)}</span></p>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+
+                        {mainBusStats.isFull && mainBusStats.isOpen && (
+                          <div className="mt-4 rounded-xl border border-rose-500/40 bg-rose-950/30 p-4 text-sm text-rose-100">
+                            <div className="flex items-start gap-3">
+                              <Lock className="mt-0.5 h-5 w-5 shrink-0 text-rose-300" />
+                              <div>
+                                <p className="font-semibold">This bus is fully booked</p>
+                                <p className="mt-1 text-xs text-rose-200/90">No spots are available on this bus. Please choose another bus.</p>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+
+                        {mainBusStats.isOpen && !mainBusStats.isFull && (
+                          <div className="mt-4 rounded-xl border border-teal-500/20 bg-teal-500/5 p-4">
+                            <p className="text-sm font-medium text-teal-100">Ready to reserve</p>
+                            <p className="mt-1 text-xs leading-relaxed text-teal-200/80">Enter passenger details in the reservation panel to confirm your bus reservation.</p>
+                          </div>
+                        )}
+
+                        <BusPassengerRoster
+                          reservations={reservations.filter((r) => r.bus_id === mainBus.id)}
+                          remaining={mainBusStats.available}
+                        />
+                      </div>
+                    )}
+                  </section>
+
+                  {mainBus && mainBusStats && mainBusStats.isOpen && !mainBusStats.isFull ? (
+                    <div className="order-1 lg:order-2">
+                      <BookingPanel
+                      selectedBus={mainBus}
+                      bookingMode={bookingMode}
+                      selectedSeats={[]}
+                      stolenSeats={[]}
+                      onClearSelection={() => { /* no-op */ }}
+                      onBookingSuccess={() => { void refetch(); setBookingDraftDirty(false) }}
+                      onRefetch={refetch}
+                      onDraftDirtyChange={setBookingDraftDirty}
+                      bookingSettings={bookingSettings}
+                      availableSeats={mainBusStats.available}
+                      isV0Mode={false}
+                      selectionMode="bus-only"
+                      busOptions={busStats.map((s) => ({ id: s.bus.id, name: s.bus.name, registration_number: s.bus.registration_number, available: s.available, opens_at: s.bus.opens_at, open_timezone: s.bus.open_timezone, isFull: s.isFull, isOpen: s.isOpen }))}
+                      onSwitchBus={(busId) => { setMainBusId(busId) }}
+                        onSetBookingMode={(mode) => setBookingMode(mode)}
+                      />
+                    </div>
+                  ) : (
+                    <aside className="order-1 rounded-2xl border border-slate-800 bg-slate-900 p-5 shadow-xl shadow-black/20 lg:order-2">
+                      <p className="text-[10px] font-semibold uppercase tracking-[0.2em] text-teal-400">Reservation</p>
+                      <h2 className="mt-1 text-base font-semibold text-slate-100">{mainBus ? formatBusLabel(mainBus) : 'No bus selected'}</h2>
+                      <p className="mt-3 text-xs leading-relaxed text-slate-400">
+                        {!mainBus ? 'Select a bus to start your booking.' : !mainBusStats?.isOpen ? 'Booking will unlock when the scheduled opening time is reached.' : 'This bus is full. Select another bus with available spots.'}
+                      </p>
+                    </aside>
+                  )}
+                </div>
+              </>
+            )}
           </>
         )}
       </main>
@@ -813,13 +970,22 @@ export default function App() {
                         key={item.id}
                         className="rounded-lg border border-slate-800 bg-slate-950/50 px-3 py-2"
                       >
-                        <p className="text-xs text-slate-400">
-                          {lookupBookingType === 'single' ? '' : `${lookupBookingType[0].toUpperCase()}${lookupBookingType.slice(1)} · `}
-                          Seat:{' '}
-                          <span className="font-semibold text-teal-300">
-                            {item.seat_code}
-                          </span>
-                        </p>
+                        {isV0Route ? (
+                          <p className="text-xs text-slate-400">
+                            {lookupBookingType === 'single' ? '' : `${lookupBookingType[0].toUpperCase()}${lookupBookingType.slice(1)} • `}
+                            Seat:{' '}
+                            <span className="font-semibold text-teal-300">
+                              {item.seat_code}
+                            </span>
+                          </p>
+                        ) : (
+                          <p className="text-xs text-slate-400">
+                            Reservation type:{' '}
+                            <span className="font-semibold text-teal-300">
+                              {lookupBookingType[0].toUpperCase()}{lookupBookingType.slice(1)}
+                            </span>
+                          </p>
+                        )}
                         <p className="mt-1 text-xs text-slate-400">
                           Student:{' '}
                           <span className="text-slate-100">{item.student_name}</span>
@@ -864,6 +1030,7 @@ export default function App() {
                   onClick={() =>
                     downloadReceipt({
                       busName: lookupBus?.name ?? 'Unknown bus',
+                      busDisplayName: lookupBus?.display_name ?? undefined,
                       registrationNumber: lookupBus?.registration_number,
                       busAccentHex: lookupBus?.accent_color,
                       bookingType:
@@ -872,13 +1039,19 @@ export default function App() {
                           : lookupBookingType === 'couple'
                             ? 'Couple'
                             : 'Single',
+                      bookingGroupId: lookupResult.booking_group_id
+                        ?.replace(/-/g, '')
+                        .slice(0, 8)
+                        .toUpperCase(),
                       seats: lookupSeats.map((item) => ({
                         seatCode: item.seat_code,
                         studentName: item.student_name,
-                        studentId: item.student_id ?? normalizedLookupId,
+                        studentId: item.student_id || '—',
                         isBusLeader: item.is_bus_leader === true,
                       })),
                       bookedAt: lookupResult.created_at,
+                      isV0Mode: isV0Route,
+                      hideSeatNumbers: !isV0Route,
                     })
                   }
                   className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-teal-500/40 bg-teal-500/10 px-3 py-2.5 text-xs font-semibold text-teal-300 transition hover:bg-teal-500/20"

@@ -4,11 +4,13 @@ import type { BookingSettings, Bus, PublicReservation } from '../types/bus'
 
 const POLL_INTERVAL_MS = 3_000
 const BUS_SELECT =
-  'id, name, registration_number, display_name, accent_color, layout_matrix, is_active, created_at'
+  'id, name, registration_number, display_name, accent_color, layout_matrix, is_active, opens_at, open_timezone, created_at'
 const DEFAULT_BOOKING_SETTINGS: BookingSettings = {
   id: 1,
-  group_min_seats: 3,
+  group_min_seats: 2,
   group_max_seats: null,
+  lock_full_buses: true,
+  hide_seats_in_report: true,
 }
 
 const errorMessage = (err: unknown) =>
@@ -38,7 +40,7 @@ export function useBusData({ pauseRefresh = false }: { pauseRefresh?: boolean } 
         .order('name', { ascending: true }),
       supabase
         .from('booking_settings')
-        .select('id, group_min_seats, group_max_seats')
+        .select('id, group_min_seats, group_max_seats, lock_full_buses, hide_seats_in_report')
         .eq('id', 1)
         .maybeSingle(),
     ])
@@ -60,16 +62,20 @@ export function useBusData({ pauseRefresh = false }: { pauseRefresh?: boolean } 
       nextReservations = (reservationRows ?? []) as PublicReservation[]
     }
 
-    const nextSettings = (settingsResult.data as BookingSettings | null) ?? DEFAULT_BOOKING_SETTINGS
+    const nextSettings = (settingsResult.data as Partial<BookingSettings> | null) ?? DEFAULT_BOOKING_SETTINGS
     setBuses(nextBuses)
     setReservations(nextReservations)
+    const minSeats = Math.max(2, Math.min(10, Math.trunc(nextSettings.group_min_seats ?? 2)))
+    const maxSeats =
+      typeof nextSettings.group_max_seats === 'number' && nextSettings.group_max_seats >= minSeats
+        ? Math.trunc(nextSettings.group_max_seats)
+        : null
     setBookingSettings({
       id: 1,
-      group_min_seats: Math.max(3, nextSettings.group_min_seats ?? 3),
-      group_max_seats:
-        typeof nextSettings.group_max_seats === 'number' && nextSettings.group_max_seats >= 3
-          ? Math.trunc(nextSettings.group_max_seats)
-          : null,
+      group_min_seats: minSeats,
+      group_max_seats: maxSeats,
+      lock_full_buses: nextSettings.lock_full_buses ?? true,
+      hide_seats_in_report: nextSettings.hide_seats_in_report ?? true,
     })
   }, [])
 

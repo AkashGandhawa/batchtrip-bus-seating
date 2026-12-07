@@ -78,11 +78,13 @@ type BusEditDraft = {
 const BUS_SELECT =
   'id, name, registration_number, display_name, accent_color, layout_matrix, is_active, created_at'
 
-// A booking group is classified purely by how many reservations share its
-// booking_group_id across the FULL dataset. The stored booking_type column is
-// not trusted here: older group bookings were persisted as 'couple'.
+// Prefer stored booking_type (supports 2-person non-adjacent groups).
+// Fall back to group size only for legacy/missing booking_type values.
 const bookingTypeForGroupSize = (groupSize: number): BookingType =>
   groupSize >= 3 ? 'group' : groupSize === 2 ? 'couple' : 'single'
+
+const normalizeBookingType = (value: unknown): BookingType | null =>
+  value === 'group' || value === 'couple' || value === 'single' ? value : null
 
 const bookingTypeLabel = (type: BookingType): 'Single' | 'Couple' | 'Group' =>
   type === 'group' ? 'Group' : type === 'couple' ? 'Couple' : 'Single'
@@ -504,11 +506,13 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
   const [pageSizeSelection, setPageSizeSelection] =
     useState<PageSizeSelection>(25)
   const [customPageSize, setCustomPageSize] = useState(15)
-  const [bookingSettings, setBookingSettings] = useState({ group_min_seats: 3, group_max_seats: null as number | null })
+  const [bookingSettings, setBookingSettings] = useState({ group_min_seats: 2, group_max_seats: null as number | null })
   const [settingsMode, setSettingsMode] = useState<'full' | 'fixed'>('full')
   const [settingsFixedMax, setSettingsFixedMax] = useState(5)
   const [settingsSaving, setSettingsSaving] = useState(false)
   const [settingsMessage, setSettingsMessage] = useState<string | null>(null)
+  const [hideSeatsInReport, setHideSeatsInReport] = useState(true)
+  const [hideSeatsSaving, setHideSeatsSaving] = useState(false)
   const [purgeOpen, setPurgeOpen] = useState(false)
   const [purgeConfirmText, setPurgeConfirmText] = useState('')
   const [purgeSuccess, setPurgeSuccess] = useState<string | null>(null)
@@ -537,14 +541,16 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
   const refreshBookingSettings = useCallback(async () => {
     const { data, error } = await supabase
       .from('booking_settings')
-      .select('id, group_min_seats, group_max_seats')
+      .select('id, group_min_seats, group_max_seats, hide_seats_in_report')
       .eq('id', 1)
       .maybeSingle()
     if (error) { setActionError(error.message); return }
-    const s = data ?? { id: 1, group_min_seats: 3, group_max_seats: null }
-    setBookingSettings({ group_min_seats: s.group_min_seats ?? 3, group_max_seats: s.group_max_seats ?? null })
+    const s = data ?? { id: 1, group_min_seats: 2, group_max_seats: null, hide_seats_in_report: true }
+    const minSeats = Math.max(2, Math.min(10, Math.trunc(s.group_min_seats ?? 2)))
+    setBookingSettings({ group_min_seats: minSeats, group_max_seats: s.group_max_seats ?? null })
     setSettingsMode(s.group_max_seats === null ? 'full' : 'fixed')
     setSettingsFixedMax(s.group_max_seats ?? 5)
+    setHideSeatsInReport(s.hide_seats_in_report ?? true)
   }, [])
 
   useEffect(() => {
@@ -592,7 +598,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
       const [reservationsResult, busesResult, settingsResult] = await Promise.all([
         supabase.from('reservations').select('*'),
         supabase.from('buses').select(BUS_SELECT).order('name', { ascending: true }),
-        supabase.from('booking_settings').select('id, group_min_seats, group_max_seats').eq('id', 1).maybeSingle(),
+        supabase.from('booking_settings').select('id, group_min_seats, group_max_seats, hide_seats_in_report').eq('id', 1).maybeSingle(),
       ])
       if (cancelled) return
       if (reservationsResult.error) setActionError(reservationsResult.error.message)
@@ -601,9 +607,11 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
       else setAdminBuses((busesResult.data ?? []) as Bus[])
       if (!settingsResult.error && settingsResult.data) {
         const s = settingsResult.data
-        setBookingSettings({ group_min_seats: s.group_min_seats ?? 3, group_max_seats: s.group_max_seats ?? null })
+        const minSeats = Math.max(2, Math.min(10, Math.trunc(s.group_min_seats ?? 2)))
+        setBookingSettings({ group_min_seats: minSeats, group_max_seats: s.group_max_seats ?? null })
         setSettingsMode(s.group_max_seats === null ? 'full' : 'fixed')
-        setSettingsFixedMax(s.group_max_seats ?? 5)
+        setSettingsFixedMax(s.group_max_seats ?? Math.max(5, minSeats))
+        setHideSeatsInReport(s.hide_seats_in_report ?? true)
       }
       setAdminReservationsLoading(false)
     }
@@ -629,11 +637,12 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
     return counts
   }, [adminReservations])
 
-  // Single source of truth for the table, the cancel dialog and the CSV export.
-  // It always reads the full-dataset group size, so filtering the table can
-  // never turn a 3-seat group into a couple or a single.
+  // Single source of truth for table/dialog/CSV.
+  // Prefer stored booking_type (supports 2-person non-adjacent groups); fall back
+  // to full-dataset group size for legacy rows missing booking_type.
   const bookingTypeFor = useCallback(
     (reservation: Reservation): BookingType =>
+      normalizeBookingType((reservation as Reservation & { booking_type?: unknown }).booking_type) ??
       bookingTypeForGroupSize(groupSizes.get(reservation.booking_group_id) ?? 1),
     [groupSizes],
   )
@@ -850,16 +859,29 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
     setSettingsSaving(true)
     setSettingsMessage(null)
     setActionError(null)
-    const group_max_seats = settingsMode === 'full' ? null : Math.max(3, Math.trunc(settingsFixedMax))
+    const group_min_seats = Math.max(2, Math.min(10, Math.trunc(bookingSettings.group_min_seats || 2)))
+    const group_max_seats = settingsMode === 'full' ? null : Math.max(group_min_seats, Math.trunc(settingsFixedMax || group_min_seats))
     const { error } = await supabase
       .from('booking_settings')
-      .update({ group_max_seats, group_min_seats: 3, updated_at: new Date().toISOString() })
+      .update({ group_max_seats, group_min_seats, hide_seats_in_report: hideSeatsInReport, updated_at: new Date().toISOString() })
       .eq('id', 1)
     setSettingsSaving(false)
     if (error) { setActionError(error.message); return }
-    setBookingSettings({ group_min_seats: 3, group_max_seats })
-    setSettingsMessage(group_max_seats === null ? 'Group max set to full bus capacity.' : `Group max set to ${group_max_seats} seats.`)
+    setBookingSettings({ group_min_seats, group_max_seats })
+    setSettingsMessage(group_max_seats === null ? `Group bookings: ${group_min_seats}+ seats (full bus capacity).` : `Group bookings: ${group_min_seats}-${group_max_seats} seats.`)
     await refreshBookingSettings()
+  }
+
+  const handleToggleHideSeatsInReport = async (next: boolean) => {
+    setHideSeatsSaving(true)
+    setActionError(null)
+    const { error } = await supabase
+      .from('booking_settings')
+      .update({ hide_seats_in_report: next, updated_at: new Date().toISOString() })
+      .eq('id', 1)
+    setHideSeatsSaving(false)
+    if (error) { setActionError(error.message); return }
+    setHideSeatsInReport(next)
   }
 
   const handleSignOut = async () => {
@@ -1121,25 +1143,27 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
     )
   }
 
-  const downloadReservationsCsv = (rows: Reservation[]) => {
+  const downloadReservationsCsv = (rows: Reservation[], hideSeatAllocation: boolean) => {
     const header = [
       'Bus',
-      'Seat',
+      ...(hideSeatAllocation ? [] : ['Seat']),
+      'Category',
       'Student Name',
       'Index Number',
-      'Booking Type',
       'Bus Leader',
+      'Group Ref',
       'Booked At',
     ]
     const escape = (value: string) => `"${value.replaceAll('"', '""')}"`
     const lines = rows.map((reservation) =>
       [
         busNames.get(reservation.bus_id) ?? 'Unknown Bus',
-        reservation.seat_code,
+        ...(hideSeatAllocation ? [] : [reservation.seat_code]),
+        bookingTypeLabel(bookingTypeFor(reservation)),
         reservation.student_name,
         reservation.student_id,
-        bookingTypeLabel(bookingTypeFor(reservation)),
         reservation.is_bus_leader ? 'Yes' : 'No',
+        reservation.booking_group_id,
         formatDate(reservation.created_at),
       ]
         .map(escape)
@@ -1157,7 +1181,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
   }
 
   const handleExportCsv = () => {
-    downloadReservationsCsv(filteredReservations)
+    downloadReservationsCsv(filteredReservations, hideSeatsInReport)
   }
 
   const handlePrintReport = () => {
@@ -1165,6 +1189,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
       buses: adminBuses.length > 0 ? adminBuses : buses,
       reservations: adminReservations,
       busFilter,
+      hideSeatAllocation: hideSeatsInReport,
     })
     if (!opened) {
       setActionError(
@@ -1181,7 +1206,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
     setPurgeSuccess(null)
 
     try {
-      downloadReservationsCsv(adminReservations)
+      downloadReservationsCsv(adminReservations, hideSeatsInReport)
 
       const { error } = await supabase
         .from('reservations')
@@ -1646,6 +1671,19 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                     )}
                   </div>
                 </label>
+                <label className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-950/60 px-3 py-2 text-xs text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={hideSeatsInReport}
+                    disabled={hideSeatsSaving}
+                    onChange={(e) => void handleToggleHideSeatsInReport(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-teal-500 focus:ring-teal-500/40"
+                  />
+                  <span className="select-none">
+                    Hide seat allocation in report
+                    {hideSeatsSaving ? <span className="ml-1 text-slate-500">(saving...)</span> : null}
+                  </span>
+                </label>
                 <button
                   type="button"
                   onClick={handleExportCsv}
@@ -2048,7 +2086,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
               <section className="rounded-xl border border-slate-800 bg-slate-950/50 p-4">
                 <h3 className="text-sm font-semibold text-slate-100">Group Booking Settings</h3>
                 <p className="mt-1 text-xs text-slate-400">
-                  Control how many seats a public group booking can include. Minimum is always 3.
+                  Control how many seats a public group booking can include. Groups can start at 2 seats (non-adjacent). Couple mode remains exactly 2 adjacent seats.
                 </p>
                 <div className="mt-4 space-y-3">
                   <label className="flex items-start gap-2 text-xs text-slate-300">
@@ -2074,20 +2112,34 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                     />
                     <span className="flex-1">
                       <span className="font-medium text-slate-100">Fixed Maximum Seats</span>
-                      <span className="block text-slate-500">Set a hard cap, e.g. 5, 6, or 8.</span>
-                      {settingsMode === 'fixed' && (
-                        <input
-                          type="number"
-                          min={3}
-                          value={settingsFixedMax}
-                          onChange={(e) => setSettingsFixedMax(Math.max(3, Number(e.target.value) || 3))}
-                          className="mt-2 w-32 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-teal-500 focus:outline-none"
-                        />
-                      )}
+                      <span className="block text-slate-500">Set a hard cap (for example 4, 6, or 8).</span>
                     </span>
                   </label>
                 </div>
-                <div className="mt-4 flex items-center gap-3">
+                <div className="mt-4 flex flex-wrap items-end gap-3">
+                  <label className="block">
+                    <span className="mb-1 block text-[11px] text-slate-400">Min seats per group</span>
+                    <input
+                      type="number"
+                      min={2}
+                      max={10}
+                      value={bookingSettings.group_min_seats}
+                      onChange={(e) => setBookingSettings((prev) => ({ ...prev, group_min_seats: Math.max(2, Math.min(10, Math.trunc(Number(e.target.value || 2)))) }))}
+                      className="w-28 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-teal-500 focus:outline-none"
+                    />
+                  </label>
+                  {settingsMode === 'fixed' && (
+                    <label className="block">
+                      <span className="mb-1 block text-[11px] text-slate-400">Custom max (&gt;= min)</span>
+                      <input
+                        type="number"
+                        min={Math.max(2, bookingSettings.group_min_seats)}
+                        value={settingsFixedMax}
+                        onChange={(e) => setSettingsFixedMax(Math.max(Math.max(2, bookingSettings.group_min_seats), Math.trunc(Number(e.target.value || bookingSettings.group_min_seats))))}
+                        className="w-28 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 focus:border-teal-500 focus:outline-none"
+                      />
+                    </label>
+                  )}
                   <button
                     type="button"
                     disabled={settingsSaving}
@@ -2100,7 +2152,7 @@ export default function AdminPanel({ onClose, buses, onRefresh }: AdminPanelProp
                   {settingsMessage && <span className="text-xs text-teal-300">{settingsMessage}</span>}
                 </div>
                 <p className="mt-2 text-[11px] text-slate-500">
-                  Current: {bookingSettings.group_max_seats === null ? 'full bus capacity' : `${bookingSettings.group_max_seats} seats max`}.
+                  Current: {bookingSettings.group_min_seats}+ seats{bookingSettings.group_max_seats === null ? ' (full bus capacity max)' : `, max ${bookingSettings.group_max_seats}`}. 2-person groups are allowed (non-adjacent). Couple mode remains adjacent-only.
                 </p>
               </section>
 

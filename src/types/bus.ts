@@ -19,6 +19,8 @@ export interface Bus {
   accent_color: string | null
   layout_matrix: LayoutCell[][]
   is_active: boolean
+  opens_at?: string | null
+  open_timezone?: string
   created_at: string
 }
 
@@ -46,4 +48,6 @@ export interface BookingSettings {
   id: number
   group_min_seats: number
   group_max_seats: number | null
+  lock_full_buses: boolean
+  hide_seats_in_report: boolean
 }

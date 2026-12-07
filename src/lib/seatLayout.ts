@@ -142,6 +142,71 @@ export const isSeatCodeDisabled = (
   return cell ? isSeatDisabled(cell) : false
 }
 
+export const getAvailableSeatCodes = (
+  bus: Pick<Bus, 'layout_matrix'>,
+  reservedSeatCodes: Set<string>,
+): string[] => getBookableSeatCodes(bus).filter((code) => !reservedSeatCodes.has(code))
+
+export const getAvailableAdjacentPairs = (
+  bus: Pick<Bus, 'layout_matrix'>,
+  reservedSeatCodes: Set<string>,
+): string[][] => {
+  const pairs: string[][] = []
+  bus.layout_matrix.forEach((row, rowIndex) => {
+    const blocks = getRowSeatBlocks(row, rowIndex)
+    for (const block of blocks) {
+      if (block.status !== 'active') continue
+      const ordered = block.seatCodes.filter((code) => !reservedSeatCodes.has(code))
+      for (let i = 0; i < ordered.length - 1; i++) {
+        const a = ordered[i]
+        const b = ordered[i + 1]
+        const aIdx = block.seatCodes.indexOf(a)
+        const bIdx = block.seatCodes.indexOf(b)
+        if (bIdx - aIdx === 1) pairs.push([a, b])
+      }
+    }
+  })
+  return pairs
+}
+
+const shuffle = <T,>(items: T[]): T[] => {
+  const arr = [...items]
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1))
+    ;[arr[i], arr[j]] = [arr[j], arr[i]]
+  }
+  return arr
+}
+
+export const pickRandomSeats = (
+  bus: Pick<Bus, 'layout_matrix'>,
+  reservedSeatCodes: Set<string>,
+  count: number,
+  bookingType?: 'single' | 'couple' | 'group',
+): { seats: string[] } | { error: string } => {
+  if (count === 2 && bookingType === 'couple') {
+    const pairs = getAvailableAdjacentPairs(bus, reservedSeatCodes)
+    if (pairs.length > 0) {
+      const pair = pairs[Math.floor(Math.random() * pairs.length)]
+      return { seats: [...pair] }
+    }
+    const available = getAvailableSeatCodes(bus, reservedSeatCodes)
+    if (available.length >= 2) {
+      return {
+        error:
+          'No adjacent seat pair is available on this bus right now (remaining seats are not side-by-side). You can book as a 2-person Group (non-adjacent) or as two Single seats, or switch to another bus.',
+      }
+    }
+    return { error: `Not enough remaining seats on this bus (${available.length} remaining).` }
+  }
+
+  const available = getAvailableSeatCodes(bus, reservedSeatCodes)
+  if (available.length < count) {
+    return { error: `Not enough remaining seats on this bus (${available.length} remaining).` }
+  }
+  return { seats: shuffle(available).slice(0, count) }
+}
+
 export const setBlockSeatStatus = (
   layout: LayoutCell[][],
   rowIndex: number,

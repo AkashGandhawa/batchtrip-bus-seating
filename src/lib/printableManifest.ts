@@ -7,6 +7,8 @@ export type PrintableBusReportOptions = {
   /** 'all' (default) prints every active bus; otherwise pass the selected bus id. */
   busFilter?: string
   generatedAt?: Date
+  /** When true (default), hide seat codes/numbers in the printable report. */
+  hideSeatAllocation?: boolean
 }
 
 type CategoryKind = 'badge' | 'muted' | 'plain'
@@ -83,7 +85,7 @@ const formatPrintedAt = (date: Date): string => {
   }
 }
 
-const renderRow = (row: AttendanceRow, startsBlock: boolean): string => {
+const renderRow = (row: AttendanceRow, startsBlock: boolean, hideSeatAllocation: boolean): string => {
   const classes = [
     startsBlock ? 'block-start' : '',
     row.blank ? 'write-row' : '',
@@ -99,7 +101,7 @@ const renderRow = (row: AttendanceRow, startsBlock: boolean): string => {
   const nameCell = row.blank
     ? '<span class="write-line"></span>'
     : `${escapeHtml(row.studentName)}${
-        row.isBusLeader ? ' <span class="leader-tag">LEADER</span>' : ''
+        row.isBusLeader ? ' <span class="leader-tag">BUS LEADER</span>' : ''
       }`
   const indexCell = row.blank
     ? '<span class="write-line"></span>'
@@ -107,7 +109,7 @@ const renderRow = (row: AttendanceRow, startsBlock: boolean): string => {
 
   return `<tr${classes ? ` class="${classes}"` : ''}>
     <td class="num">${row.number}</td>
-    <td class="seat">${escapeHtml(row.seatCode)}</td>
+    ${hideSeatAllocation ? '' : `<td class="seat">${escapeHtml(row.seatCode)}</td>`}
     <td class="cat">${categoryCell}</td>
     <td class="name">${nameCell}</td>
     <td class="index">${indexCell}</td>
@@ -115,34 +117,37 @@ const renderRow = (row: AttendanceRow, startsBlock: boolean): string => {
   </tr>`
 }
 
-const renderSection = (section: ManifestSection): string => {
+const renderSection = (section: ManifestSection, hideSeatAllocation: boolean): string => {
   const body = section.blocks
     .map((block) =>
       block.rows
-        .map((row, index) => renderRow(row, Boolean(block.label) && index === 0))
+        .map((row, index) => renderRow(row, Boolean(block.label) && index === 0, hideSeatAllocation))
         .join(''),
     )
     .join('')
 
+  const colSpan = hideSeatAllocation ? 5 : 6
   return `<tbody class="manifest-section section-${section.key}">
     <tr class="section-row">
-      <td colspan="6">${escapeHtml(section.title)}
-        <span class="section-note">· ${escapeHtml(section.note)}</span>
+      <td colspan="${colSpan}">${escapeHtml(section.title)}
+        <span class="section-note">• ${escapeHtml(section.note)}</span>
       </td>
     </tr>
     ${body}
   </tbody>`
 }
 
-const renderLeaders = (leaders: Reservation[]): string => {
+const renderLeaders = (leaders: Reservation[], hideSeatAllocation: boolean): string => {
   if (leaders.length === 0) {
     return '<span class="muted">No bus leader assigned for this bus.</span>'
   }
   return leaders
-    .map(
-      (leader) =>
-        `<span class="leader-chip"><strong>${escapeHtml(leader.student_name)}</strong> · ${escapeHtml(leader.student_id)} · Seat ${escapeHtml(leader.seat_code)}</span>`,
-    )
+    .map((leader) => {
+      const tail = hideSeatAllocation
+        ? ` • ${escapeHtml(leader.student_id)}`
+        : ` • ${escapeHtml(leader.student_id)} • Seat ${escapeHtml(leader.seat_code)}`
+      return `<span class="leader-chip"><strong>${escapeHtml(leader.student_name)}</strong>${tail}</span>`
+    })
     .join('')
 }
 
@@ -151,7 +156,7 @@ const buildManifest = (bus: Bus, reservations: Reservation[]) => {
     (reservation) => reservation.bus_id === bus.id,
   )
 
-  // Classification always uses the full-bus booking_group_id count.
+  // Prefer stored booking_type (supports 2-person non-adjacent groups); fall back to group size.
   const groupsByBooking = new Map<string, Reservation[]>()
   for (const reservation of busReservations) {
     const members = groupsByBooking.get(reservation.booking_group_id) ?? []
@@ -164,7 +169,11 @@ const buildManifest = (bus: Bus, reservations: Reservation[]) => {
   const singleReservations: Reservation[] = []
 
   for (const members of groupsByBooking.values()) {
-    if (members.length >= 3) groupBlocks.push(members)
+    const type = members[0]?.booking_type
+    if (type === 'group') groupBlocks.push(members)
+    else if (type === 'couple') coupleBlocks.push(members)
+    else if (type === 'single') singleReservations.push(...members)
+    else if (members.length >= 3) groupBlocks.push(members)
     else if (members.length === 2) coupleBlocks.push(members)
     else if (members.length === 1) singleReservations.push(members[0])
   }
@@ -266,7 +275,7 @@ const buildManifest = (bus: Bus, reservations: Reservation[]) => {
     sections.push({
       key: 'backup',
       title: 'Backup / Standby Seats',
-      note: `${backupSeatCodes.length} write-in ${plural(backupSeatCodes.length, 'row')}`,
+      note: `${backupSeatCodes.length} ${plural(backupSeatCodes.length, 'seat')}`,
       blocks: [
         {
           label: '',
@@ -302,17 +311,17 @@ const buildBusPage = (
   printedAt: string,
   pageNumber: number,
   pageCount: number,
+  hideSeatAllocation: boolean,
 ): string => {
   const { sections, leaders, backupSeatCount, reservedCount, totalSeatCount } =
     buildManifest(bus, reservations)
-  const busName = bus.display_name?.trim() || bus.name
+  const displayName = bus.display_name?.trim()
+  const busName = displayName && displayName !== bus.name ? `${bus.name} · ${displayName}` : bus.name
   const registrationNumber = (bus.registration_number ?? '').trim()
-  const hasRegistration =
-    registrationNumber.length > 0 &&
-    registrationNumber.toLowerCase() !== 'registration pending'
+  const hasRegistration = registrationNumber.length > 0 && !/pending/i.test(registrationNumber)
   const tableBody =
-    sections.map(renderSection).join('') ||
-    `<tbody><tr class="empty-row"><td colspan="6">No reservations or backup rows for this bus.</td></tr></tbody>`
+    sections.map((section) => renderSection(section, hideSeatAllocation)).join('') ||
+    `<tbody><tr class="empty-row"><td colspan="${hideSeatAllocation ? 5 : 6}">No reservations or backup rows for this bus.</td></tr></tbody>`
 
   return `<section class="bus-page" aria-label="${escapeHtml(busName)} attendance sheet">
     <header class="page-header">
@@ -333,24 +342,30 @@ const buildBusPage = (
       <div class="header-foot">
         <div class="leaders-box">
           <span class="leaders-label">Bus Leaders</span>
-          ${renderLeaders(leaders)}
+          ${renderLeaders(leaders, hideSeatAllocation)}
         </div>
         <p class="meta">Page ${pageNumber} of ${pageCount} · Printed ${escapeHtml(printedAt)}</p>
       </div>
     </header>
     <table>
       <colgroup>
-        <col style="width:4%">
+        ${hideSeatAllocation
+          ? `<col style="width:4%">
+        <col style="width:15%">
+        <col style="width:35%">
+        <col style="width:10%">
+        <col style="width:36%">`
+          : `<col style="width:4%">
         <col style="width:6%">
         <col style="width:13%">
         <col style="width:31%">
         <col style="width:10%">
-        <col style="width:36%">
+        <col style="width:36%">`}
       </colgroup>
       <thead>
         <tr>
           <th scope="col">#</th>
-          <th scope="col">Seat</th>
+          ${hideSeatAllocation ? '' : '<th scope="col">Seat</th>'}
           <th scope="col">Category</th>
           <th scope="col">Student Name</th>
           <th scope="col">Index</th>
@@ -580,6 +595,7 @@ export const openPrintableBusReport = ({
   reservations,
   busFilter = 'all',
   generatedAt = new Date(),
+  hideSeatAllocation = true,
 }: PrintableBusReportOptions): boolean => {
   const targetBuses =
     busFilter && busFilter !== 'all'
@@ -591,15 +607,18 @@ export const openPrintableBusReport = ({
   const pages =
     targetBuses
       .map((bus, index) =>
-        buildBusPage(bus, reservations, printedAt, index + 1, pageCount),
+        buildBusPage(bus, reservations, printedAt, index + 1, pageCount, hideSeatAllocation),
       )
       .join('\n') ||
     '<section class="bus-page empty-page"><p class="empty-state">No active buses are available for this report.</p></section>'
 
-  const selectedBus =
-    busFilter && busFilter !== 'all'
-      ? targetBuses[0]?.display_name?.trim() || targetBuses[0]?.name
-      : null
+  const selectedBus = (() => {
+    if (!(busFilter && busFilter !== 'all')) return null
+    const b = targetBuses[0]
+    if (!b) return null
+    const dn = b.display_name?.trim()
+    return dn && dn !== b.name ? `${b.name} · ${dn}` : b.name
+  })()
   const documentTitle = selectedBus
     ? `Attendance Report — ${selectedBus}`
     : 'Attendance Report — All Buses'

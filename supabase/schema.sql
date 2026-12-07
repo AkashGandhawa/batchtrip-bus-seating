@@ -8,6 +8,8 @@ CREATE TABLE IF NOT EXISTS public.buses (
   accent_color TEXT DEFAULT 'sky',
   layout_matrix JSONB NOT NULL,
   is_active BOOLEAN DEFAULT true,
+  opens_at TIMESTAMPTZ NULL,
+  open_timezone TEXT NOT NULL DEFAULT 'Asia/Colombo',
   created_at TIMESTAMPTZ DEFAULT now()
 );
 
@@ -16,17 +18,26 @@ ALTER TABLE public.buses ADD COLUMN IF NOT EXISTS display_name TEXT NOT NULL DEF
 ALTER TABLE public.buses ADD COLUMN IF NOT EXISTS accent_color TEXT DEFAULT 'sky';
 ALTER TABLE public.buses ALTER COLUMN accent_color DROP NOT NULL;
 ALTER TABLE public.buses ALTER COLUMN accent_color SET DEFAULT 'sky';
+ALTER TABLE public.buses ADD COLUMN IF NOT EXISTS opens_at TIMESTAMPTZ NULL;
+ALTER TABLE public.buses ADD COLUMN IF NOT EXISTS open_timezone TEXT NOT NULL DEFAULT 'Asia/Colombo';
 
 CREATE TABLE IF NOT EXISTS public.booking_settings (
   id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-  group_min_seats INT NOT NULL DEFAULT 3 CHECK (group_min_seats >= 3),
+  group_min_seats INT NOT NULL DEFAULT 2 CHECK (group_min_seats >= 2),
   group_max_seats INT DEFAULT NULL CHECK (group_max_seats IS NULL OR group_max_seats >= group_min_seats),
+  lock_full_buses BOOLEAN NOT NULL DEFAULT true,
+  hide_seats_in_report BOOLEAN NOT NULL DEFAULT true,
   updated_at TIMESTAMPTZ DEFAULT now()
 );
 
-INSERT INTO public.booking_settings (id, group_min_seats, group_max_seats)
-VALUES (1, 3, NULL)
+INSERT INTO public.booking_settings (id, group_min_seats, group_max_seats, lock_full_buses, hide_seats_in_report)
+VALUES (1, 2, NULL, true, true)
 ON CONFLICT (id) DO NOTHING;
+
+ALTER TABLE public.booking_settings
+  ADD COLUMN IF NOT EXISTS lock_full_buses BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE public.booking_settings
+  ADD COLUMN IF NOT EXISTS hide_seats_in_report BOOLEAN NOT NULL DEFAULT true;
 
 CREATE TABLE IF NOT EXISTS public.reservations (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -132,15 +143,18 @@ FROM public.reservations AS r;
 REVOKE ALL ON public.public_reservations FROM PUBLIC;
 GRANT SELECT ON public.public_reservations TO anon, authenticated;
 
-CREATE OR REPLACE FUNCTION public.book_seats(p_bus_id UUID, p_seats JSONB)
+DROP FUNCTION IF EXISTS public.book_seats(UUID, JSONB);
+CREATE OR REPLACE FUNCTION public.book_seats(p_bus_id UUID, p_seats JSONB, p_booking_type TEXT DEFAULT NULL)
 RETURNS UUID
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public, pg_temp
-AS $$
+AS $
 DECLARE
   v_group_id UUID := gen_random_uuid();
   v_bus_id UUID;
+  v_bus_is_active BOOLEAN;
+  v_bus_opens_at TIMESTAMPTZ;
   v_seat JSONB;
   v_seat_code TEXT;
   v_student_id TEXT;
@@ -150,10 +164,12 @@ DECLARE
   v_max_row INT;
   v_min_cell INT;
   v_max_cell INT;
-  v_group_min INT := 3;
+  v_group_min INT := 2;
   v_group_max INT;
+  v_lock_full_buses BOOLEAN := true;
   v_available INT;
   v_booking_type TEXT;
+  v_requested_type TEXT;
   v_count INT;
 BEGIN
   IF jsonb_typeof(p_seats) IS DISTINCT FROM 'array' THEN
@@ -164,21 +180,34 @@ BEGIN
   IF v_count < 1 THEN
     RAISE EXCEPTION 'A booking must contain at least one seat.';
   END IF;
+  v_requested_type := lower(nullif(btrim(COALESCE(p_booking_type, '')), ''));
 
-  SELECT COALESCE(group_min_seats, 3), group_max_seats
-  INTO v_group_min, v_group_max
+  SELECT
+    COALESCE(group_min_seats, 2),
+    group_max_seats,
+    COALESCE(lock_full_buses, true)
+  INTO v_group_min, v_group_max, v_lock_full_buses
   FROM public.booking_settings
   WHERE id = 1;
 
-  v_group_min := GREATEST(3, COALESCE(v_group_min, 3));
+  v_group_min := GREATEST(2, COALESCE(v_group_min, 2));
 
-  SELECT b.id INTO v_bus_id
+  SELECT b.id, b.is_active, b.opens_at
+  INTO v_bus_id, v_bus_is_active, v_bus_opens_at
   FROM public.buses AS b
-  WHERE b.id = p_bus_id AND b.is_active
+  WHERE b.id = p_bus_id
   FOR UPDATE;
 
   IF NOT FOUND THEN
     RAISE EXCEPTION 'This bus is not available for booking.';
+  END IF;
+
+  IF v_bus_is_active IS DISTINCT FROM true THEN
+    RAISE EXCEPTION 'This bus is currently hidden/unavailable for booking.';
+  END IF;
+
+  IF v_bus_opens_at IS NOT NULL AND now() < v_bus_opens_at THEN
+    RAISE EXCEPTION 'Reservations for this bus have not opened yet.';
   END IF;
 
   SELECT count(*) INTO v_available
@@ -193,20 +222,48 @@ BEGIN
       WHERE r.bus_id = p_bus_id AND r.seat_code = layout_cells.cell_json ->> 'seatCode'
     );
 
-  IF v_count = 1 THEN
+  IF v_lock_full_buses AND v_available <= 0 THEN
+    RAISE EXCEPTION 'This bus is fully booked.';
+  END IF;
+
+  IF v_count > v_available THEN
+    RAISE EXCEPTION 'Not enough remaining seats on this bus (% remaining).', v_available;
+  END IF;
+
+  IF v_requested_type IS NOT NULL AND v_requested_type NOT IN ('single', 'couple', 'group') THEN
+    RAISE EXCEPTION 'Invalid booking type.';
+  END IF;
+
+  IF v_requested_type = 'single' THEN
     v_booking_type := 'single';
-  ELSIF v_count = 2 THEN
+  ELSIF v_requested_type = 'couple' THEN
     v_booking_type := 'couple';
-  ELSE
+  ELSIF v_requested_type = 'group' THEN
     v_booking_type := 'group';
-    IF v_count < v_group_min THEN
-      RAISE EXCEPTION 'Group bookings must include at least % seats.', v_group_min;
+  ELSE
+    IF v_count = 1 THEN
+      v_booking_type := 'single';
+    ELSIF v_count = 2 THEN
+      v_booking_type := 'couple';
+    ELSE
+      v_booking_type := 'group';
+    END IF;
+  END IF;
+
+  IF v_booking_type = 'single' AND v_count <> 1 THEN
+    RAISE EXCEPTION 'Single bookings must include exactly 1 seat.';
+  END IF;
+
+  IF v_booking_type = 'couple' AND v_count <> 2 THEN
+    RAISE EXCEPTION 'Couple bookings must include exactly 2 seats.';
+  END IF;
+
+  IF v_booking_type = 'group' THEN
+    IF v_count < GREATEST(2, COALESCE(v_group_min, 2)) THEN
+      RAISE EXCEPTION 'Group bookings must include at least % seats.', GREATEST(2, COALESCE(v_group_min, 2));
     END IF;
     IF v_group_max IS NOT NULL AND v_count > v_group_max THEN
       RAISE EXCEPTION 'Group bookings can include at most % seats.', v_group_max;
-    END IF;
-    IF v_count > v_available THEN
-      RAISE EXCEPTION 'Group booking exceeds available seats on this bus.';
     END IF;
   END IF;
 
@@ -264,7 +321,7 @@ BEGIN
     END IF;
   END LOOP;
 
-  IF v_count = 2 THEN
+  IF v_booking_type = 'couple' THEN
     WITH seat_positions AS (
       SELECT
         layout_rows.row_ord AS row_number,
@@ -319,7 +376,9 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION public.book_seats(UUID, JSONB) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.book_seats(UUID, JSONB, TEXT) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.book_seats(UUID, JSONB) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.book_seats(UUID, JSONB, TEXT) TO anon, authenticated;
 
 DROP FUNCTION IF EXISTS public.lookup_booking_by_index(TEXT);
 
